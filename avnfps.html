@@ -98,18 +98,6 @@
       border-bottom: 2px solid var(--motif-hi);
     }
 
-    .led {
-      width: 14px;
-      height: 14px;
-      border-radius: 9999px;
-      border: 1px solid #222;
-      display: inline-block;
-      box-shadow: inset -2px -2px 3px rgba(0, 0, 0, 0.35), inset 2px 2px 3px rgba(255, 255, 255, 0.6);
-    }
-    .led-green { background: #38d938; }
-    .led-amber { background: #f5b727; }
-    .led-red { background: #e04848; }
-    .led-gray { background: #8c9298; }
 
     .monitor-table {
       width: 100%;
@@ -315,14 +303,6 @@
         <span id="sourceBadge" class="badge-src src-init">INIT</span>
         <span id="lastFetchText" class="font-mono text-[10px] text-[#222]">Last fetch: never</span>
       </div>
-      <div class="flex flex-wrap items-center gap-1 text-[10px]">
-        <span class="font-bold">CORS Proxy:</span>
-        <input id="proxyInput" type="text" placeholder="optional e.g. https://corsproxy.io/?" class="bevel-in px-1.5 py-0.5 font-mono text-[10px] w-56" />
-        <button class="motif-btn px-2 py-0.5" id="btnSaveProxy">Set</button>
-        <button class="motif-btn px-2 py-0.5" id="btnPresetProxy" title="Use corsproxy.io">Preset</button>
-        <button class="motif-btn px-2 py-0.5" id="btnClearProxy">Clear</button>
-        <span id="proxyModeBadge" class="badge-src src-init">DIRECT</span>
-      </div>
     </div>
 
     <div class="p-2 space-y-2">
@@ -337,13 +317,6 @@
           <button class="motif-btn px-2.5 py-1" id="btnRefreshNow">Refresh Now</button>
         </div>
         <button class="motif-btn px-4 py-1 font-bold shrink-0" style="background:#38d938;" id="btnQueue">Queue</button>
-      </div>
-
-      <!-- Status LEDs -->
-      <div class="flex flex-wrap items-center gap-5 px-2 py-1 text-[11px] font-semibold">
-        <div class="flex items-center gap-1.5"><span>INGEST-px2f</span><span class="led led-gray" id="ledIngest"></span></div>
-        <div class="flex items-center gap-1.5"><span>XMIT-px2f</span><span class="led led-gray" id="ledXmit"></span></div>
-        <div class="flex items-center gap-1.5"><span>DATA-px2f</span><span class="led led-gray" id="ledData"></span></div>
       </div>
 
       <!-- Monitor Grid -->
@@ -521,10 +494,8 @@
 
   <script>
     const DEFAULT_SITES = ["KPAH", "KCGI", "KEVV", "KMVN", "KOWB"];
-    const PROXY_STORAGE_KEY = "avnfp_cors_proxy_v1";
     const RULES_STORAGE_KEY = "avnfp_ob92_rules_xml_v1";
     const REPO_DATA_URL = "./data/weather.json";
-    const FALLBACK_PROXIES = [];
     const DEFAULT_RULES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <configuration>
   <rules>
@@ -621,7 +592,6 @@
       records: {},
       guidanceCache: {},
       queued: [],
-      corsProxy: "",
       rulesXml: DEFAULT_RULES_XML,
       rulesConfig: initialRules.rules,
       dataSource: "INIT",
@@ -630,26 +600,6 @@
       loading: false,
       editor: { site: "KPAH", mode: "Editor", prodType: "RTN", guidanceTab: "METARS" }
     };
-
-    function loadProxySetting() {
-      try {
-        const p = localStorage.getItem(PROXY_STORAGE_KEY) || "";
-        state.corsProxy = p;
-        document.getElementById("proxyInput").value = p;
-      } catch (_) {}
-      updateProxyBadge();
-    }
-
-    function updateProxyBadge() {
-      const el = document.getElementById("proxyModeBadge");
-      if (state.corsProxy) {
-        el.textContent = "PROXY";
-        el.className = "badge-src src-partial";
-      } else {
-        el.textContent = "DIRECT";
-        el.className = "badge-src src-init";
-      }
-    }
 
     function loadRulesXmlSetting() {
       try {
@@ -674,18 +624,6 @@
       try { localStorage.setItem(RULES_STORAGE_KEY, xmlText); } catch (_) {}
       recalculateAllEvaluations();
       render();
-    }
-
-    function buildProxiedUrl(url, customProxy = state.corsProxy) {
-      const proxy = (customProxy || "").trim();
-      if (!proxy) return url;
-      if (!/^https?:\/\//i.test(proxy)) {
-        return url;
-      }
-      if (proxy.includes("{url}")) return proxy.replace("{url}", encodeURIComponent(url));
-      return proxy.endsWith("=") || proxy.endsWith("?") || proxy.endsWith("/")
-        ? proxy + encodeURIComponent(url)
-        : proxy + url;
     }
 
     function setStatus(msg) {
@@ -915,28 +853,9 @@
     }
 
     async function fetchText(url) {
-      const candidates = [];
-      const custom = (state.corsProxy || "").trim();
-      if (custom) {
-        candidates.push(buildProxiedUrl(url, custom));
-      } else {
-        candidates.push(url);
-        for (const p of FALLBACK_PROXIES) {
-          candidates.push(buildProxiedUrl(url, p));
-        }
-      }
-
-      let lastErr = null;
-      for (const target of candidates) {
-        try {
-          const res = await fetch(target, { cache: "no-store" });
-          if (!res.ok) throw new Error(`HTTP ${res.status} for ${target}`);
-          return await res.text();
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      throw lastErr || new Error(`Failed to fetch ${url}`);
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+      return await res.text();
     }
 
     async function fetchMetarsAndTafs(sites) {
@@ -960,8 +879,7 @@
           }
         }
       } catch (err) {
-        const originHint = window.location.origin === "null" ? " (file:// origin blocked by CORS; set a CORS Proxy or host on HTTP/GitHub Pages)" : "";
-        errors.push(`AWC METAR failed: ${err.message || err}${originHint}`);
+        errors.push(`AWC METAR failed: ${err.message || err}`);
       }
 
       if (!metarOk) {
@@ -984,7 +902,7 @@
         );
         const nwsErrs = nwsResults.filter(r => r.status === "rejected").length;
         if (!metarOk && nwsErrs === sites.length) {
-          errors.push("NWS obs fallback also failed (CORS/network).");
+          errors.push("NWS obs fallback also failed (network).");
         }
       }
 
@@ -998,8 +916,7 @@
           }
         }
       } catch (err) {
-        const originHint = window.location.origin === "null" ? " (file:// origin blocked by CORS; set a CORS Proxy or host on HTTP/GitHub Pages)" : "";
-        errors.push(`TAF fetch failed: ${err.message || err}${originHint}`);
+        errors.push(`TAF fetch failed: ${err.message || err}`);
       }
 
       return { metarBySite, tafBySite, errors };
@@ -1046,11 +963,9 @@
 
     async function refreshAllData() {
       state.loading = true;
-      document.getElementById("ledIngest").className = "led led-amber";
-      document.getElementById("ledData").className = "led led-amber";
       setStatus("Fetching live METAR/TAF data from aviationweather.gov...");
 
-      // Try same-origin GitHub Pages snapshot first (works with zero external CORS proxy)
+      // Try same-origin GitHub Pages snapshot first
       try {
         const snapRes = await fetch(REPO_DATA_URL, { cache: "no-store" });
         if (snapRes.ok) {
@@ -1086,9 +1001,6 @@
               }
             }
             state.dataSource = "REPO";
-            document.getElementById("ledIngest").className = "led led-green";
-            document.getElementById("ledData").className = "led led-green";
-            document.getElementById("ledXmit").className = "led led-gray";
             state.loading = false;
             render();
             setStatus(`Loaded repo snapshot (${REPO_DATA_URL}, UTC ${state.lastFetchUtc}).`);
@@ -1134,19 +1046,10 @@
 
       if (populated === state.sites.length && errors.length === 0) {
         state.dataSource = "LIVE";
-        document.getElementById("ledIngest").className = "led led-green";
-        document.getElementById("ledData").className = "led led-green";
-        document.getElementById("ledXmit").className = "led led-green";
       } else if (populated > 0) {
         state.dataSource = "PARTIAL";
-        document.getElementById("ledIngest").className = "led led-amber";
-        document.getElementById("ledData").className = "led led-amber";
-        document.getElementById("ledXmit").className = "led led-gray";
       } else {
         state.dataSource = "ERR";
-        document.getElementById("ledIngest").className = "led led-red";
-        document.getElementById("ledData").className = "led led-red";
-        document.getElementById("ledXmit").className = "led led-gray";
       }
 
       state.loading = false;
@@ -1396,33 +1299,6 @@
     }
 
     // Event wiring
-    document.getElementById("btnSaveProxy").onclick = () => {
-      const val = document.getElementById("proxyInput").value.trim();
-      if (val && !/^https?:\/\//i.test(val)) {
-        setStatus("CORS Proxy must start with http:// or https:// (ignored relative path).");
-        return;
-      }
-      state.corsProxy = val;
-      try { localStorage.setItem(PROXY_STORAGE_KEY, val); } catch (_) {}
-      updateProxyBadge();
-      refreshAllData();
-    };
-    document.getElementById("btnPresetProxy").onclick = () => {
-      const val = "https://corsproxy.io/?";
-      state.corsProxy = val;
-      document.getElementById("proxyInput").value = val;
-      try { localStorage.setItem(PROXY_STORAGE_KEY, val); } catch (_) {}
-      updateProxyBadge();
-      refreshAllData();
-    };
-    document.getElementById("btnClearProxy").onclick = () => {
-      state.corsProxy = "";
-      document.getElementById("proxyInput").value = "";
-      try { localStorage.removeItem(PROXY_STORAGE_KEY); } catch (_) {}
-      updateProxyBadge();
-      refreshAllData();
-    };
-
     document.getElementById("btnRefreshNow").onclick = refreshAllData;
     document.getElementById("btnRefreshTop").onclick = refreshAllData;
     document.getElementById("btnOpenEditor").onclick = () => openEditorForSite(state.selectedSite, "RTN");
@@ -1654,8 +1530,6 @@
         }
       }
     }
-
-    loadProxySetting();
     loadRulesXmlSetting();
     render();
     refreshAllData();
