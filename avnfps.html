@@ -726,7 +726,7 @@
       const sfrac = text.match(/\b(\d+)\/(\d+)SM\b/);
       if (sfrac) return parseInt(sfrac[1], 10) / parseInt(sfrac[2], 10);
       const whole = text.match(/\b(\d+)SM\b/);
-      if (whole) return parseFloat(whole[1]);
+      if (whole) return Math.min(parseFloat(whole[1]), 6.5); // >6SM equals P6SM
       return null;
     }
 
@@ -734,7 +734,7 @@
       if (!text) return null;
       if (/\b(SKC|CLR|CAVOK|NSC|NCD)\b/.test(text)) return 99999;
       const matches = [...text.matchAll(/\b(BKN|OVC|VV)(\d{3})\b/g)];
-      if (!matches.length) return null;
+      if (!matches.length) return /\b(FEW|SCT)\d{3}\b/.test(text) ? 99999 : null;
       return Math.min(...matches.map(m => parseInt(m[2], 10) * 100));
     }
 
@@ -758,13 +758,32 @@
       return { wind, vis, ceiling, hasTs, wxTokens, cat: flightCategory(vis, ceiling) };
     }
 
-    function selectActiveTafPeriod(rawTaf) {
-      if (!rawTaf) return null;
+    function tafTimeMs(day, hour, min, ref) {
+      const r = new Date(ref);
+      const opts = [-1, 0, 1].map(k => Date.UTC(r.getUTCFullYear(), r.getUTCMonth() + k, day, hour, min));
+      return opts.sort((x, y) => Math.abs(x - ref) - Math.abs(y - ref))[0];
+    }
+
+    // Prevailing forecast at a given time: base, then FM (replaces) and finished BECMG (amends)
+    function prevailingTaf(rawTaf, atMs) {
       const parts = rawTaf.split(/\s+(?=FM\d{6}|TEMPO\b|BECMG\b|PROB\d{2}\b)/);
-      const base = parts[0] || rawTaf;
-      const wind = parseWind(base);
-      const vis = parseVis(base);
-      const ceiling = parseSkyCeiling(base);
+      let cur = { text: parts[0], wind: parseWind(parts[0]), vis: parseVis(parts[0]), ceiling: parseSkyCeiling(parts[0]) };
+      for (const p of parts.slice(1)) {
+        const fm = p.match(/^FM(\d{2})(\d{2})(\d{2})/);
+        const bc = p.match(/^BECMG\s+\d{4}\/(\d{2})(\d{2})/);
+        const m = fm || bc;
+        if (!m || tafTimeMs(+m[1], +m[2], fm ? +m[3] : 0, atMs) > atMs) continue;
+        const next = { text: p, wind: parseWind(p), vis: parseVis(p), ceiling: parseSkyCeiling(p) };
+        if (fm) { cur = next; continue; }
+        next.text = cur.text + " " + p;
+        for (const k in next) if (next[k] !== null) cur[k] = next[k];
+      }
+      return cur;
+    }
+
+    function selectActiveTafPeriod(rawTaf, atMs = Date.now()) {
+      if (!rawTaf) return null;
+      const { text: base, wind, vis, ceiling } = prevailingTaf(rawTaf, atMs);
       const hasTs = /\bTS\b/.test(base);
       const wxTokens = [...rawTaf.matchAll(/\b(?:[-+]|VC)?(?:FZRA|FZDZ|PL|TSRA|SHRA|DZ|RA|SN|FG|BR|HZ|GR|GS|SQ)\b/g)].map(m => m[0]);
       return { wind, vis, ceiling, hasTs, wxTokens, cat: flightCategory(vis, ceiling) };
@@ -910,13 +929,24 @@
       };
     }
 
+    function evaluateSite(pm, rawTaf) {
+      const ev = evaluateTolerance(pm, selectActiveTafPeriod(rawTaf));
+      const later = evaluateTolerance(pm, selectActiveTafPeriod(rawTaf, Date.now() + 3600000));
+      ev.persistVis = later.vis;
+      ev.persistWnd = later.wnd;
+      ev.persistWx = later.wx;
+      ev.persistCig = later.cig;
+      ev.persistCat = later.tpe;
+      return ev;
+    }
+
     function recalculateAllEvaluations() {
       for (const site of state.sites) {
         const rec = state.records[site];
         if (!rec) continue;
         rec.parsedMetar = parseMetar(rec.rawMetar || "");
         rec.activePeriod = selectActiveTafPeriod(rec.rawTaf || "");
-        rec.eval = evaluateTolerance(rec.parsedMetar, rec.activePeriod);
+        rec.eval = evaluateSite(rec.parsedMetar, rec.rawTaf || "");
       }
     }
 
@@ -1083,7 +1113,7 @@
                 draftTaf: prev.draftTaf || taf || "",
                 parsedMetar,
                 activePeriod,
-                eval: evaluateTolerance(parsedMetar, activePeriod)
+                eval: evaluateSite(parsedMetar, taf)
               };
               if (sData.lamp || sData.mos) {
                 const ts = state.lastFetchUtc;
@@ -1119,7 +1149,7 @@
 
         const parsedMetar = parseMetar(rawMetar);
         const activePeriod = selectActiveTafPeriod(taf);
-        const evalRes = evaluateTolerance(parsedMetar, activePeriod);
+        const evalRes = evaluateSite(parsedMetar, taf);
 
         const now = new Date();
         const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
@@ -1256,7 +1286,7 @@
           ["tpe", ev.tpe], ["vis", ev.vis], ["wnd", ev.wnd], ["wx", ev.wx], ["cig", ev.cig], ["cat", ev.tpe]
         ]));
         tr.appendChild(makeGroup("persist", [
-          ["vis", ev.persistVis], ["wnd", ev.persistWnd], ["wx", ev.persistWx], ["cig", ev.persistCig], ["cat", ev.persistCig]
+          ["vis", ev.persistVis], ["wnd", ev.persistWnd], ["wx", ev.persistWx], ["cig", ev.persistCig], ["cat", ev.persistCat]
         ]));
         tr.appendChild(makeGroup("ltg", [["ts", ev.ltg]]));
         tr.appendChild(makeGroup("rltg", [["ts", ev.rtfg]]));
