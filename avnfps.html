@@ -1490,6 +1490,7 @@
     loadRulesXmlSetting();
     render();
     refreshAllData();
+    setInterval(refreshAllData, 5 * 60 * 1000); // reload data every 5 minutes
   </script>
 </body>
 </html>
