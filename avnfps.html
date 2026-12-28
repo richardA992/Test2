@@ -858,70 +858,6 @@
       return await res.text();
     }
 
-    async function fetchMetarsAndTafs(sites) {
-      const ids = sites.join(",");
-      const metarBySite = {};
-      const tafBySite = {};
-      const errors = [];
-      sites.forEach(s => { metarBySite[s] = []; tafBySite[s] = ""; });
-
-      const metarUrl = `https://aviationweather.gov/api/data/metar?ids=${encodeURIComponent(ids)}&hours=12&format=raw`;
-      const tafUrl = `https://aviationweather.gov/api/data/taf?ids=${encodeURIComponent(ids)}&format=raw`;
-
-      let metarOk = false;
-      try {
-        const rawMetar = await fetchText(metarUrl);
-        for (const line of rawMetar.split(/\r?\n/).map(l => l.trim()).filter(Boolean)) {
-          const m = line.match(/\b(K[A-Z]{3})\b/);
-          if (m && metarBySite[m[1]]) {
-            metarBySite[m[1]].push(line);
-            metarOk = true;
-          }
-        }
-      } catch (err) {
-        errors.push(`AWC METAR failed: ${err.message || err}`);
-      }
-
-      if (!metarOk) {
-        // Fallback: NWS API latest observation per station (no TAF text in NWS obs)
-        const nwsResults = await Promise.allSettled(
-          sites.map(async (site) => {
-            const url = `https://api.weather.gov/stations/${encodeURIComponent(site)}/observations/latest`;
-            const res = await fetch(url, {
-              cache: "no-store",
-              headers: { "Accept": "application/geo+json" }
-            });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const json = await res.json();
-            const raw = json?.properties?.rawMessage;
-            if (raw && typeof raw === "string") {
-              metarBySite[site].push(raw.trim());
-              metarOk = true;
-            }
-          })
-        );
-        const nwsErrs = nwsResults.filter(r => r.status === "rejected").length;
-        if (!metarOk && nwsErrs === sites.length) {
-          errors.push("NWS obs fallback also failed (network).");
-        }
-      }
-
-      try {
-        const rawTaf = await fetchText(tafUrl);
-        const blocks = rawTaf.split(/\r?\n(?=(?:TAF\s+)?K[A-Z]{3}\b)/).map(b => b.trim()).filter(Boolean);
-        for (const blk of blocks) {
-          const m = blk.match(/\b(K[A-Z]{3})\b/);
-          if (m && tafBySite[m[1]] !== undefined && !tafBySite[m[1]]) {
-            tafBySite[m[1]] = formatTafLines(blk);
-          }
-        }
-      } catch (err) {
-        errors.push(`TAF fetch failed: ${err.message || err}`);
-      }
-
-      return { metarBySite, tafBySite, errors };
-    }
-
     // Turn LAMP/MOS rows into TAF-style lines
     function mosToTaf(model, site, rows, nowMs = Date.now()) {
       const z = n => String(n).padStart(2, "0");
@@ -1020,99 +956,100 @@
       return state.guidanceCache[key];
     }
 
+    // Live METARs and TAFs from Iowa Environmental Mesonet; the repo snapshot is the backup
+    const IEM = "https://mesonet.agron.iastate.edu/cgi-bin";
+
+    function reportMs(text, now) {
+      const m = String(text || "").match(/\b(\d{2})(\d{2})(\d{2})Z\b/);
+      return m ? tafTimeMs(+m[1], +m[2], +m[3], now) : 0;
+    }
+    function tafEndMs(text, now) {
+      const m = String(text || "").match(/\b\d{4}\/(\d{2})(\d{2})\b/);
+      return m ? tafTimeMs(+m[1], +m[2], 0, now) : 0;
+    }
+
+    async function fetchLiveMetars(sites, now) {
+      const stations = sites.map(s => `station=${s.slice(1)}`).join("&");
+      const iso = t => new Date(t).toISOString().slice(0, 19) + "Z";
+      const url = `${IEM}/request/asos.py?${stations}&data=metar&report_type=3&report_type=4&tz=UTC&format=onlycomma&sts=${iso(now - 12 * 3600000)}&ets=${iso(now + 3600000)}`;
+      const out = {};
+      for (const line of (await fetchText(url)).split(/\r?\n/)) {
+        const m = line.match(/^[^,]+,[^,]+,(?:(?:METAR|SPECI)\s+)?(K[A-Z]{3}\s+\d{6}Z.*)$/);
+        if (!m) continue;
+        const site = m[1].slice(0, 4);
+        (out[site] = out[site] || []).push(m[1].trim());
+      }
+      for (const list of Object.values(out)) list.sort((a, b) => reportMs(b, now) - reportMs(a, now));
+      return out;
+    }
+
+    async function fetchLiveTaf(site) {
+      const text = await fetchText(`${IEM}/afos/retrieve.py?pil=TAF${site.slice(1)}&fmt=text&limit=1`);
+      const m = text.match(new RegExp(`\\b${site}\\s+\\d{6}Z[^=\\x03]*`));
+      return m ? formatTafLines(m[0]) : "";
+    }
+
     async function refreshAllData() {
       state.loading = true;
-      setStatus("Fetching live METAR/TAF data from aviationweather.gov...");
+      setStatus("Fetching METAR/TAF data...");
+      const now = Date.now();
+      const [snapR, metarR, ...tafR] = await Promise.allSettled([
+        fetch(REPO_DATA_URL, { cache: "no-store" }).then(r => r.ok ? r.json() : null),
+        fetchLiveMetars(state.sites, now),
+        ...state.sites.map(fetchLiveTaf)
+      ]);
+      const snap = (snapR.status === "fulfilled" && snapR.value && snapR.value.sites) || {};
+      const live = metarR.status === "fulfilled" ? metarR.value : {};
+      const hhmm = t => t ? new Date(t).toISOString().slice(11, 16) : "--:--";
+      let liveCount = 0;
+      const problems = [];
 
-      // Try same-origin GitHub Pages snapshot first
-      try {
-        const snapRes = await fetch(REPO_DATA_URL, { cache: "no-store" });
-        if (snapRes.ok) {
-          const snap = await snapRes.json();
-          if (snap && snap.sites) {
-            state.lastErrors = [];
-            state.lastFetchUtc = snap.fetchedUtc || new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
-            const hhmm = String(state.lastFetchUtc).slice(11, 16);
-            for (const site of state.sites) {
-              const sData = snap.sites[site] || {};
-              const metars = Array.isArray(sData.metars) ? sData.metars : [];
-              const taf = sData.taf || "";
-              const rawMetar = metars[0] || "";
-              const prev = state.records[site] || {};
-              const parsedMetar = parseMetar(rawMetar);
-              const activePeriod = selectActiveTafPeriod(taf);
-              state.records[site] = {
-                site,
-                tafTime: taf ? hhmm : "--:--",
-                mtrTime: rawMetar ? hhmm : "--:--",
-                rawMetar,
-                metarHistory: metars,
-                rawTaf: taf,
-                draftTaf: prev.draftTaf || taf || "",
-                parsedMetar,
-                activePeriod,
-                eval: evaluateSite(parsedMetar, taf)
-              };
-              if (sData.lamp || sData.mos) {
-                const ts = state.lastFetchUtc;
-                if (sData.lamp) state.guidanceCache[`${site}:LAMP`] = { ok: true, text: sData.lamp, fetchedUtc: ts };
-                if (sData.mos) state.guidanceCache[`${site}:GFS`] = { ok: true, text: sData.mos, fetchedUtc: ts };
-              }
-            }
-            state.dataSource = "REPO";
-            state.loading = false;
-            render();
-            setStatus(`Loaded repo snapshot (${REPO_DATA_URL}, UTC ${state.lastFetchUtc}).`);
-            await refreshGuidanceForSite(state.editor.site);
-            return;
-          }
-        }
-      } catch (_) {}
+      state.sites.forEach((site, i) => {
+        const old = snap[site] || {};
+        const liveTaf = tafR[i].status === "fulfilled" ? tafR[i].value : "";
+        // use whichever copy is newer
+        const liveWins = reportMs(live[site]?.[0], now) > 0 && reportMs(live[site]?.[0], now) >= reportMs(old.metars?.[0], now);
+        const metars = liveWins ? live[site] : (old.metars || []);
+        const tafLive = !!liveTaf && reportMs(liveTaf, now) >= reportMs(old.taf, now);
+        const taf = tafLive ? liveTaf : (old.taf || "");
+        if (liveWins && tafLive) liveCount++;
 
-      const { metarBySite, tafBySite, errors } = await fetchMetarsAndTafs(state.sites);
-      state.lastErrors = errors;
-      state.lastFetchUtc = new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
-
-      let populated = 0;
-      for (const site of state.sites) {
-        const metars = metarBySite[site] || [];
-        const taf = tafBySite[site] || "";
         const rawMetar = metars[0] || "";
+        const obsTime = reportMs(rawMetar, now);
+        // never grade an old observation or an expired TAF
+        const obsOk = obsTime && now - obsTime <= 90 * 60000;
+        const tafOk = taf && !(tafEndMs(taf, now) && tafEndMs(taf, now) < now);
+        if (!obsOk) problems.push(`${site} METAR missing or old`);
+        if (!tafOk) problems.push(`${site} TAF missing or expired`);
+
         const prev = state.records[site] || {};
-        const draftTaf = prev.draftTaf || taf || "";
-        if (rawMetar || taf) populated++;
-
-        const parsedMetar = parseMetar(rawMetar);
-        const activePeriod = selectActiveTafPeriod(taf);
-        const evalRes = evaluateSite(parsedMetar, taf);
-
-        const now = new Date();
-        const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
-
+        const parsedMetar = obsOk ? parseMetar(rawMetar) : null;
+        const goodTaf = tafOk ? taf : "";
         state.records[site] = {
           site,
-          tafTime: taf ? hhmm : "--:--",
-          mtrTime: rawMetar ? hhmm : "--:--",
+          tafTime: hhmm(reportMs(taf, now)),
+          mtrTime: hhmm(obsTime),
           rawMetar,
           metarHistory: metars,
-          rawTaf: taf,
-          draftTaf,
+          rawTaf: goodTaf,
+          draftTaf: prev.draftTaf && prev.draftTaf !== prev.rawTaf ? prev.draftTaf : goodTaf,
           parsedMetar,
-          activePeriod,
-          eval: evalRes
+          activePeriod: selectActiveTafPeriod(goodTaf),
+          eval: evaluateSite(parsedMetar, goodTaf)
         };
-      }
+      });
 
-      if (populated === state.sites.length && errors.length === 0) {
-        state.dataSource = "LIVE";
-      } else if (populated > 0) {
-        state.dataSource = "PARTIAL";
-      } else {
-        state.dataSource = "ERR";
-      }
-
+      state.dataSource = liveCount === state.sites.length ? "LIVE" : liveCount ? "PARTIAL" : Object.keys(snap).length ? "REPO" : "ERR";
+      state.lastFetchUtc = new Date(now).toISOString().replace("T", " ").slice(0, 19) + "Z";
       state.loading = false;
       render();
+      const failed = [metarR, ...tafR].find(r => r.status === "rejected");
+      setStatus([
+        `Live for ${liveCount} of ${state.sites.length} sites.`,
+        liveCount < state.sites.length ? `Others use the repo snapshot (${snapR.value?.fetchedUtc || "unavailable"}).` : "",
+        failed ? `Live fetch error: ${failed.reason?.message || failed.reason}` : "",
+        problems.join("; ")
+      ].filter(Boolean).join(" "));
       await refreshGuidanceForSite(state.editor.site);
     }
 
@@ -1323,7 +1260,7 @@
       badge.textContent = state.dataSource;
       badge.className = "badge-src " + (
         state.dataSource === "LIVE" ? "src-live"
-          : state.dataSource === "REPO" ? "src-live"
+          : state.dataSource === "REPO" ? "src-partial"
           : state.dataSource === "PARTIAL" ? "src-partial"
           : state.dataSource === "ERR" ? "src-err"
           : "src-init"
