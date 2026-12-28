@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Aviation Forecast Monitoring System</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/h5wasm@0.7.8/dist/iife/h5wasm.js"></script>
   <style>
     :root {
       --motif-bg: #c0c0c0;
@@ -1143,7 +1144,9 @@
       if (rec.eval?.reasons?.length) {
         lines.push("RULES: " + rec.eval.reasons.join(" | "));
       }
-      if (colKey === "persist" || colKey === "ltg" || colKey === "rtfg" || colKey === "ccfp" || colKey === "grids") {
+      if (colKey === "ltg") lines.push("LTG: " + (rec.eval?.ltgText || "No data"));
+      if (colKey === "rltg") lines.push("RLTG: " + (rec.eval?.rltgText || "No data"));
+      if (colKey === "ccfp" || colKey === "grids") {
         lines.push(`COLUMN ${colKey.toUpperCase()}: UNLINKED / N/A in browser situational awareness mode.`);
       }
       if (rec.rawTaf) {
@@ -1336,6 +1339,7 @@
     }
 
     function render() {
+      applyLightning();
       const badge = document.getElementById("sourceBadge");
       badge.textContent = state.dataSource;
       badge.className = "badge-src " + (
@@ -1486,11 +1490,163 @@
     document.getElementById("menuOptions").onclick = openRulesModal;
     document.getElementById("menuHelp").onclick = () => setStatus("AvnFPS OB8.3.1 browser emulator with OB9.2.X XML rule evaluation.");
 
+    // ===== Lightning (ltg) and LAMP lightning probability (rltg) =====
+    // Logic from Unidata awips2 LtgMonitor / RadLtgMonitor, ltg.cfg and rltg.cfg
+    const SITE_POS = { KPAH: [37.061, -88.774], KCGI: [37.225, -89.571], KEVV: [38.037, -87.532], KMVN: [38.323, -88.858], KOWB: [37.740, -87.167] };
+    const LTG_MILES = 20, LTG_AGE_MS = 15 * 60000;
+    const GLM_URL = "https://noaa-goes19.s3.amazonaws.com";
+    const glmFiles = new Map();   // key -> { t, flashes: [[lat, lon]] }
+    const lampProb = {};          // site -> [{ t, p }]
+    let glmStatus = { ok: false, note: "Lightning data loading" };
+
+    function milesBetween(a, b, c, d) {
+      const r = Math.PI / 180;
+      const h = Math.sin((c - a) * r / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin((d - b) * r / 2) ** 2;
+      return 7918 * Math.asin(Math.sqrt(h));
+    }
+
+    function glmKeyTime(key) {
+      const m = key.match(/_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})/);
+      return m ? Date.UTC(+m[1], 0, +m[2], +m[3], +m[4], +m[5]) : NaN;
+    }
+
+    async function listGlmKeys(now) {
+      const keys = [];
+      const hours = new Set([now - LTG_AGE_MS, now].map(ms => Math.floor(ms / 3600000)));
+      for (const h of hours) {
+        const d = new Date(h * 3600000);
+        const doy = Math.floor((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000) + 1;
+        const prefix = `GLM-L2-LCFA/${d.getUTCFullYear()}/${String(doy).padStart(3, "0")}/${String(d.getUTCHours()).padStart(2, "0")}/`;
+        const res = await fetch(`${GLM_URL}/?list-type=2&prefix=${prefix}`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        for (const m of (await res.text()).matchAll(/<Key>([^<]+\.nc)<\/Key>/g)) keys.push(m[1]);
+      }
+      return keys.filter(k => now - glmKeyTime(k) <= LTG_AGE_MS);
+    }
+
+    async function loadGlmFile(key, FS) {
+      const res = await fetch(`${GLM_URL}/${key}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const name = "glm.nc";
+      FS.writeFile(name, new Uint8Array(await res.arrayBuffer()));
+      // no await between here and unlink, so parallel downloads can share the name
+      const f = new h5wasm.File(name, "r");
+      try {
+        const lat = f.get("flash_lat").value, lon = f.get("flash_lon").value;
+        const flashes = [];
+        for (let i = 0; i < lat.length; i++) {
+          // keep only flashes in the region around these airports
+          if (lat[i] > 36 && lat[i] < 39.5 && lon[i] > -91 && lon[i] < -86) flashes.push([lat[i], lon[i]]);
+        }
+        glmFiles.set(key, { t: glmKeyTime(key), flashes });
+      } finally {
+        f.close();
+        FS.unlink(name);
+      }
+    }
+
+    let glmBusy = false;
+    async function refreshLightning() {
+      if (glmBusy) return;
+      glmBusy = true;
+      try {
+        const { FS } = await h5wasm.ready;
+        const now = Date.now();
+        const keys = await listGlmKeys(now);
+        const todo = keys.filter(k => !glmFiles.has(k));
+        for (let i = 0; i < todo.length; i += 6) {
+          await Promise.allSettled(todo.slice(i, i + 6).map(k => loadGlmFile(k, FS)));
+        }
+        for (const [k, v] of glmFiles) if (now - v.t > LTG_AGE_MS) glmFiles.delete(k);
+        const newest = Math.max(0, ...[...glmFiles.values()].map(v => v.t));
+        // 15 minutes of 20-second files is 45; require nearly all of them
+        const ok = now - newest < 5 * 60000 && glmFiles.size >= 40;
+        glmStatus = { ok, note: ok ? "" : `Lightning data incomplete or old (${glmFiles.size}/45 files)` };
+      } catch (err) {
+        glmStatus = { ok: false, note: `Lightning fetch failed: ${err.message || err}` };
+      } finally {
+        glmBusy = false;
+        render();
+      }
+    }
+
+    async function refreshLampProb() {
+      await Promise.all(state.sites.map(async site => {
+        try {
+          const res = await fetch(`https://mesonet.agron.iastate.edu/api/1/mos.json?station=${site}&model=LAV`, { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const rows = (await res.json()).data || [];
+          lampProb[site] = rows.map(r => {
+            const s = String(r.ftime || "").replace(" ", "T");
+            const t = Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(s) ? s : s + "Z");
+            const p = r.lp1 ?? r.LP1;
+            return { t, p: p === null || p === undefined || p === "" ? NaN : Number(p) };
+          }).filter(x => Number.isFinite(x.t) && x.p >= 0 && x.p <= 100);
+        } catch (_) {
+          delete lampProb[site];
+        }
+      }));
+      render();
+    }
+
+    // Thunder in the TAF: prevailing, VCTS, TEMPO or PROB valid at that time
+    function tafHasTs(rawTaf, atMs) {
+      const ts = x => /(^|\s)[-+]?(VC)?TS/.test(x);
+      if (ts(prevailingTaf(rawTaf, atMs).text)) return true;
+      return rawTaf.split(/\s+(?=FM\d{6}|TEMPO\b|BECMG\b|PROB\d{2}\b)/).some(p => {
+        const m = p.match(/^(?:TEMPO|PROB\d{2}(?:\s+TEMPO)?)\s+(\d{2})(\d{2})\/(\d{2})(\d{2})/);
+        return !!m && tafTimeMs(+m[1], +m[2], 0, atMs) <= atMs && tafTimeMs(+m[3], +m[4], 0, atMs) > atMs && ts(p);
+      });
+    }
+
+    function applyLightning() {
+      const now = Date.now();
+      for (const site of state.sites) {
+        const rec = state.records[site];
+        if (!rec || !rec.eval) continue;
+        const taf = rec.rawTaf || "";
+        const ev = rec.eval;
+
+        // ltg: strikes within 20 miles in the last 15 minutes vs TS in TAF now
+        ev.ltg = "c-na";
+        ev.ltgText = glmStatus.note || "No TAF";
+        const pos = SITE_POS[site];
+        let n = 0;
+        for (const f of glmFiles.values()) {
+          if (now - f.t > LTG_AGE_MS) continue;
+          for (const [la, lo] of f.flashes) if (pos && milesBetween(pos[0], pos[1], la, lo) <= LTG_MILES) n++;
+        }
+        if (pos && taf && (glmStatus.ok || n > 0)) {
+          const ts = tafHasTs(taf, now);
+          ev.ltg = ts || n === 0 ? "c-ok" : n >= 10 ? "c-bad" : "c-warn";
+          ev.ltgText = `${n} GOES flash(es) within ${LTG_MILES} mi in 15 min; TS ${ts ? "is" : "is not"} in TAF. ${glmStatus.note}`;
+        }
+
+        // rltg: highest LAMP 1-h lightning probability over the next 3 hours
+        ev.rtfg = "c-na";
+        ev.rltgText = "Missing lightning forecast";
+        const rows = (lampProb[site] || []).filter(x => x.t > now && x.t <= now + 3 * 3600000);
+        if (taf && rows.length && Math.max(...rows.map(x => x.t)) >= now + 3600000) {
+          const prob = Math.max(...rows.map(x => x.p));
+          const end = Math.max(...rows.map(x => x.t));
+          const hours = [];
+          for (let t = now; t < end; t += 3600000) hours.push(tafHasTs(taf, t));
+          // as in AvnFPS, alert only if the mismatch holds for every hour checked
+          ev.rtfg = prob >= 40 && hours.every(h => !h) ? "c-bad" : prob < 20 && hours.every(h => h) ? "c-warn" : "c-ok";
+          ev.rltgText = `LAMP lightning probability ${prob}% (next 3 h); TS ${hours.some(h => h) ? "is" : "is not"} in TAF.`;
+        }
+      }
+    }
+
     loadProxySetting();
     loadRulesXmlSetting();
     render();
     refreshAllData();
     setInterval(refreshAllData, 5 * 60 * 1000); // reload data every 5 minutes
+    refreshLightning();
+    setInterval(refreshLightning, 60 * 1000);
+    refreshLampProb();
+    setInterval(refreshLampProb, 15 * 60 * 1000);
   </script>
 </body>
 </html>
