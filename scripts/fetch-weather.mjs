@@ -11,10 +11,21 @@ const CIG_CAT = {
   5: "2000-3000", 6: "3100-6500", 7: "6600-12000", 8: ">12000/UNL"
 };
 
+// Retry server errors, rate limits and network drops up to 4 times
 async function fetchText(url) {
-  const res = await fetch(url, { headers: { "User-Agent": UA } });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  return res.text();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(20000) });
+      if (res.ok) return await res.text();
+      const err = new Error(`HTTP ${res.status} for ${url}`);
+      err.permanent = res.status < 500 && res.status !== 429;
+      throw err;
+    } catch (err) {
+      if (err.permanent || attempt >= 4) throw err;
+      console.warn(`Attempt ${attempt} failed (${err.message}); retrying`);
+      await new Promise((r) => setTimeout(r, attempt * 5000));
+    }
+  }
 }
 
 function formatTafLines(rawTaf) {
