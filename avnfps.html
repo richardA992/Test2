@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AvnFPS OB8.3.1 Monitor (OB9.2.X Rules)</title>
+  <title>Aviation Forecast Monitoring System</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     :root {
@@ -295,7 +295,7 @@
     <div class="titlebar">
       <div class="flex items-center gap-2">
         <span class="win-ctl">▾</span>
-        <span>AvnFPS OB8.3.1 Monitor connected to local host (OB9.2.X Rules)</span>
+        <span>Aviation Forecast Monitoring System</span>
       </div>
       <div class="flex items-center gap-1">
         <span class="win-ctl" id="btnRefreshTop" title="Refresh live data">↻</span>
@@ -754,8 +754,9 @@
       const vis = parseVis(raw);
       const ceiling = parseSkyCeiling(raw);
       const hasTs = /\bTS\b/.test(raw);
+      const text = raw.split(" RMK")[0];
       const wxTokens = [...raw.matchAll(/\b(?:[-+]|VC)?(?:FZRA|FZDZ|PL|TSRA|SHRA|DZ|RA|SN|FG|BR|HZ|GR|GS|SQ)\b/g)].map(m => m[0]);
-      return { wind, vis, ceiling, hasTs, wxTokens, cat: flightCategory(vis, ceiling) };
+      return { wind, vis, ceiling, hasTs, wxTokens, text, cat: flightCategory(vis, ceiling) };
     }
 
     function tafTimeMs(day, hour, min, ref) {
@@ -784,149 +785,94 @@
     function selectActiveTafPeriod(rawTaf, atMs = Date.now()) {
       if (!rawTaf) return null;
       const { text: base, wind, vis, ceiling } = prevailingTaf(rawTaf, atMs);
-      const hasTs = /\bTS\b/.test(base);
-      const wxTokens = [...rawTaf.matchAll(/\b(?:[-+]|VC)?(?:FZRA|FZDZ|PL|TSRA|SHRA|DZ|RA|SN|FG|BR|HZ|GR|GS|SQ)\b/g)].map(m => m[0]);
-      return { wind, vis, ceiling, hasTs, wxTokens, cat: flightCategory(vis, ceiling) };
+      // TEMPO groups valid at this time
+      let tempo = null, tempoText = "";
+      for (const p of rawTaf.split(/\s+(?=FM\d{6}|TEMPO\b|BECMG\b|PROB\d{2}\b)/)) {
+        const m = p.match(/^TEMPO\s+(\d{2})(\d{2})\/(\d{2})(\d{2})/);
+        if (!m || tafTimeMs(+m[1], +m[2], 0, atMs) > atMs || tafTimeMs(+m[3], +m[4], 0, atMs) <= atMs) continue;
+        tempo = { vis: parseVis(p), ceiling: parseSkyCeiling(p) };
+        tempoText = p;
+      }
+      return { wind, vis, ceiling, tempo, text: base, tempoText, cat: flightCategory(vis, ceiling) };
     }
 
     function splitWxList(val) {
       return String(val || "").split(/[;,]/).map(s => s.trim().toUpperCase()).filter(Boolean);
     }
 
+    // >>> EDIT LIMITS HERE (national amendment thresholds; replace with site CAC values)
+    const LIMITS = {
+      vis: [0.5, 1, 2, 3, 5],               // SM
+      cig: [200, 600, 1000, 2000, 3100],    // ft (3100 puts 3000 ft in the lower category)
+      fuelVis: 3, fuelCig: 2000
+    };
+    // <<<
+
+    // Rules follow the default AvnFPS mtrs.cfg
     function evaluateTolerance(pm, ap) {
-      const mtrs = (state.rulesConfig && state.rulesConfig.mtrs) || {};
-      const llwsRule = (state.rulesConfig && state.rulesConfig.llws && state.rulesConfig.llws.WSinRadar) || {};
-
-      if (!pm || !ap) {
-        return {
-          tpe: "c-na", vis: "c-na", wnd: "c-na", wx: "c-na", cig: "c-na",
-          persistVis: "c-na", persistWnd: "c-na", persistWx: "c-na", persistCig: "c-na",
-          ltg: "c-na", rtfg: "c-na", ccfp: "c-na",
-          gridVis: "c-na", gridWnd: "c-na", gridWx: "c-na", gridSky: "c-na",
-          llws: "c-na",
-          reasons: [!pm && !ap ? "Missing METAR and TAF." : !pm ? "Missing METAR." : "Missing TAF."]
-        };
-      }
-
-      const reasons = [];
-      const catDelta = Math.abs((CAT_RANK[pm.cat] ?? 3) - (CAT_RANK[ap.cat] ?? 3));
-
-      let visCls = "c-ok";
-      const vsbyCatN = parseInt(mtrs.VsbyCatDelta?.params?.ncat || "1", 10);
-      if (pm.vis !== null && ap.vis !== null) {
-        const v1 = parseFloat(mtrs.VsbyMetarThresh?.params?.vsby1 || "3.0");
-        const v2 = parseFloat(mtrs.VsbyMetarThresh?.params?.vsby2 || "3.0");
-        const t1 = parseFloat(mtrs.VsbyTafThresh?.params?.vsby1 || "3.0");
-        const t2 = parseFloat(mtrs.VsbyTafThresh?.params?.vsby2 || "3.0");
-        const opsVis = parseFloat(mtrs.AirportOpsThresh?.params?.vsby || "1");
-        const altVis = parseFloat(mtrs.FuelAlternate?.params?.vsby || "3");
-
-        if ((pm.vis <= v1 && ap.vis > v2) || (ap.vis <= t1 && pm.vis > t2)) {
-          visCls = "c-bad";
-          reasons.push(`VsbyThresh breach (${pm.vis}SM vs ${ap.vis}SM)`);
-        } else if ((pm.vis < opsVis || ap.vis < opsVis) && catDelta >= 1) {
-          visCls = "c-bad";
-          reasons.push(`AirportOps vsby alert (${pm.vis}SM vs ${ap.vis}SM)`);
-        } else if (catDelta >= vsbyCatN || Math.abs(pm.vis - ap.vis) >= 3) {
-          visCls = "c-out";
-          reasons.push(`VsbyCatDelta (${pm.vis}SM vs ${ap.vis}SM)`);
-        } else if (pm.vis < altVis || ap.vis < altVis || Math.abs(pm.vis - ap.vis) >= 1) {
-          visCls = "c-warn";
-          reasons.push(`VIS watch/alt (${pm.vis}SM vs ${ap.vis}SM)`);
-        }
-      } else {
-        visCls = "c-na";
-      }
-
-      let cigCls = "c-ok";
-      const cigCatN = parseInt(mtrs.CigCatDelta?.params?.ncat || "1", 10);
-      if (pm.ceiling !== null && ap.ceiling !== null) {
-        const cM1 = parseFloat(mtrs.CigMetarThresh?.params?.cig1 || "3100");
-        const cM2 = parseFloat(mtrs.CigMetarThresh?.params?.cig2 || "3100");
-        const cT1 = parseFloat(mtrs.CigTafThresh?.params?.cig1 || "3100");
-        const cT2 = parseFloat(mtrs.CigTafThresh?.params?.cig2 || "3100");
-        const opsCig = parseFloat(mtrs.AirportOpsThresh?.params?.cig || "500");
-        const altCig = parseFloat(mtrs.FuelAlternate?.params?.cig || "2000");
-
-        if ((pm.ceiling <= cM1 && ap.ceiling > cM2) || (ap.ceiling <= cT1 && pm.ceiling > cT2)) {
-          cigCls = "c-out";
-          reasons.push(`CigThresh diff (${pm.ceiling}FT vs ${ap.ceiling}FT)`);
-        } else if ((pm.ceiling < opsCig || ap.ceiling < opsCig) && catDelta >= 1) {
-          cigCls = "c-bad";
-          reasons.push(`AirportOps cig alert (${pm.ceiling}FT vs ${ap.ceiling}FT)`);
-        } else if (catDelta >= cigCatN || Math.abs(pm.ceiling - ap.ceiling) >= 1000) {
-          cigCls = "c-out";
-          reasons.push(`CigCatDelta (${pm.ceiling}FT vs ${ap.ceiling}FT)`);
-        } else if (pm.ceiling < altCig || ap.ceiling < altCig || Math.abs(pm.ceiling - ap.ceiling) >= 500) {
-          cigCls = "c-warn";
-          reasons.push(`CIG watch/alt (${pm.ceiling}FT vs ${ap.ceiling}FT)`);
-        }
-      } else {
-        cigCls = "c-na";
-      }
-
-      let wndCls = "c-ok";
-      if (pm.wind && ap.wind) {
-        const ffDelta = parseFloat(mtrs.FFDelta?.params?.ff || "10");
-        const ffThresh = parseFloat(mtrs.FFDelta?.params?.ff1 || "15");
-        const ddDelta = parseFloat(mtrs.DDDelta?.params?.dd || "10");
-        const ddThresh = parseFloat(mtrs.DDDelta?.params?.ff || "30");
-        const spdDiff = Math.abs((pm.wind.gst || pm.wind.spd) - (ap.wind.gst || ap.wind.spd));
-        const maxSpd = Math.max(pm.wind.spd, ap.wind.spd, pm.wind.gst || 0, ap.wind.gst || 0);
-        const dirDiff = (pm.wind.dir !== null && ap.wind.dir !== null)
-          ? Math.abs(((pm.wind.dir - ap.wind.dir + 540) % 360) - 180)
-          : 0;
-        if ((maxSpd >= ffThresh && spdDiff >= ffDelta) || (maxSpd >= ddThresh && dirDiff >= ddDelta)) {
-          wndCls = "c-out";
-          reasons.push(`Wind delta (${pm.wind.spd}KT vs ${ap.wind.spd}KT)`);
-        } else if (spdDiff >= ffDelta || dirDiff >= ddDelta) {
-          wndCls = "c-warn";
-        }
-      } else {
-        wndCls = "c-na";
-      }
-
-      let wxCls = "c-ok";
-      const wxMetarList = splitWxList(mtrs.WxMetar?.params?.wx || "TS");
-      const wxMDeltaList = splitWxList(mtrs.WxMetarDelta?.params?.wx || "FZRA;FZDZ;PL");
-      const wxTDeltaList = splitWxList(mtrs.WxTafDelta?.params?.wx || "FZRA;FZDZ;PL");
-      const pmWxUpper = (pm.wxTokens || []).map(t => t.toUpperCase());
-      const apWxUpper = (ap.wxTokens || []).map(t => t.toUpperCase());
-
-      if (wxMDeltaList.some(w => pmWxUpper.some(t => t.includes(w)) && !apWxUpper.some(t => t.includes(w)))) {
-        wxCls = "c-bad";
-        reasons.push("WxMetarDelta in METAR not TAF");
-      } else if (wxTDeltaList.some(w => apWxUpper.some(t => t.includes(w)) && !pmWxUpper.some(t => t.includes(w)))) {
-        wxCls = "c-out";
-        reasons.push("WxTafDelta in TAF not METAR");
-      } else if (wxMetarList.some(w => pmWxUpper.some(t => t.includes(w))) && !ap.hasTs) {
-        wxCls = "c-bad";
-        reasons.push("WxMetar TS observed not in TAF");
-      }
-
-      const strictCat = String(mtrs.FltCatDelta?.params?.strict || "True").toLowerCase() === "true";
-      if (strictCat && pm.cat !== ap.cat && visCls === "c-ok" && cigCls === "c-ok") {
-        cigCls = "c-warn";
-        reasons.push(`FltCatDelta (${pm.cat} vs ${ap.cat})`);
-      }
-
-      const tpeCls = (visCls === "c-bad" || cigCls === "c-bad" || wxCls === "c-bad") ? "c-bad"
-        : (visCls === "c-out" || cigCls === "c-out" || wndCls === "c-out" || wxCls === "c-out") ? "c-out"
-        : (visCls === "c-warn" || cigCls === "c-warn" || wndCls === "c-warn" || wxCls === "c-warn") ? "c-warn"
-        : (visCls === "c-na" && cigCls === "c-na") ? "c-na"
-        : "c-ok";
-
-      if (!reasons.length) reasons.push("OBS vs TAF within OB9.2.X tolerances.");
-      const llwsThreshKt = (parseFloat(llwsRule?.params?.value || "0.2") || 0.2) * 150;
-      const llwsCls = (pm.wind && pm.wind.gst && pm.wind.gst >= Math.max(30, llwsThreshKt)) ? "c-warn" : "c-ok";
-
-      return {
-        tpe: tpeCls, vis: visCls, wnd: wndCls, wx: wxCls, cig: cigCls,
+      const na = { tpe: "c-na", vis: "c-na", wnd: "c-na", wx: "c-na", cig: "c-na",
         persistVis: "c-na", persistWnd: "c-na", persistWx: "c-na", persistCig: "c-na",
         ltg: "c-na", rtfg: "c-na", ccfp: "c-na",
-        gridVis: "c-na", gridWnd: "c-na", gridWx: "c-na", gridSky: "c-na",
-        llws: llwsCls, reasons
-      };
+        gridVis: "c-na", gridWnd: "c-na", gridWx: "c-na", gridSky: "c-na", llws: "c-na" };
+      if (!pm || !ap) return { ...na, reasons: [!pm && !ap ? "Missing METAR and TAF." : !pm ? "Missing METAR." : "Missing TAF."] };
+
+      const reasons = [];
+      const RANK = ["c-ok", "c-warn", "c-out", "c-bad"];
+      const cat = (v, limits) => limits.filter(t => t <= v).length;
+
+      // Categories between the observation and the prevailing-to-TEMPO range
+      function catCheck(label, obs, prev, occ, limits) {
+        if (obs === null || prev === null) return "c-na";
+        const o = cat(obs, limits);
+        const range = [prev, occ ?? prev].map(v => cat(v, limits));
+        const d = Math.max(Math.min(...range) - o, o - Math.max(...range), 0);
+        if (d) reasons.push(`${label} differs by ${d} categor${d > 1 ? "ies" : "y"}`);
+        return RANK[Math.min(d, 3)];
+      }
+      const visCls = catCheck("Visibility", pm.vis, ap.vis, ap.tempo?.vis, LIMITS.vis);
+      const cigCls = catCheck("Ceiling", pm.ceiling, ap.ceiling, ap.tempo?.ceiling, LIMITS.cig);
+
+      let wndCls = "c-na";
+      if (pm.wind && ap.wind) {
+        wndCls = "c-ok";
+        const m = Math.max(pm.wind.spd, pm.wind.gst || 0), t = Math.max(ap.wind.spd, ap.wind.gst || 0);
+        const dir = (pm.wind.dir !== null && ap.wind.dir !== null && pm.wind.spd > 0)
+          ? Math.abs(((pm.wind.dir - ap.wind.dir + 540) % 360) - 180) : 0;
+        const windier = pm.wind.spd >= ap.wind.spd ? pm.wind.spd : ap.wind.spd;
+        if ((dir >= 30 && windier >= 12) || (Math.abs(m - t) >= 10 && Math.max(m, t) >= 12)) {
+          wndCls = "c-warn";
+          reasons.push("Wind differs");
+        }
+      }
+
+      const ts = x => /(^|\s)[-+]?(VC)?TS/.test(x);
+      const fz = x => /(^|\s)[-+]?(FZRA|FZDZ|PL)/.test(x);
+      const obs = pm.text, fcst = ap.text + " " + ap.tempoText;
+      let wxCls = "c-ok";
+      if ((ts(obs) && !ts(fcst)) || (fz(obs) && !fz(fcst))) {
+        wxCls = "c-out";
+        reasons.push("TS or freezing precip observed, not in TAF");
+      } else if ((ts(ap.text) && !ts(obs)) || (fz(ap.text) && !fz(obs))) {
+        wxCls = "c-warn";
+        reasons.push("TS or freezing precip in TAF, not observed");
+      }
+
+      // Fuel alternate: flag only when one side is below limits and the other is not
+      const low = (v, c) => (v !== null && v < LIMITS.fuelVis) || (c !== null && c < LIMITS.fuelCig);
+      const obsLow = low(pm.vis, pm.ceiling);
+      const fcstLow = low(ap.vis, ap.ceiling) || (!!ap.tempo && low(ap.tempo.vis, ap.tempo.ceiling));
+      let fuelCls = "c-ok";
+      if (obsLow !== fcstLow) {
+        fuelCls = "c-warn";
+        reasons.push(`Fuel alternate: only the ${obsLow ? "METAR" : "TAF"} is below limits`);
+      }
+
+      const all = [visCls, cigCls, wndCls, wxCls, fuelCls];
+      const tpe = visCls === "c-na" && cigCls === "c-na" ? "c-na"
+        : RANK[Math.max(...all.map(c => RANK.indexOf(c)))];
+      if (!reasons.length) reasons.push("OBS vs TAF within limits.");
+      return { ...na, tpe, vis: visCls, wnd: wndCls, wx: wxCls, cig: cigCls,
+        llws: pm.wind && pm.wind.gst >= 30 ? "c-warn" : "c-ok", reasons };
     }
 
     function evaluateSite(pm, rawTaf) {
