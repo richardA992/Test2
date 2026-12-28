@@ -922,6 +922,74 @@
       return { metarBySite, tafBySite, errors };
     }
 
+    // Turn LAMP/MOS rows into TAF-style lines
+    function mosToTaf(model, site, rows, nowMs = Date.now()) {
+      const z = n => String(n).padStart(2, "0");
+      const num = v => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) ? null : Number(v);
+      const ms = s => { s = String(s || "").replace(" ", "T"); return Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(s) ? s : s + "Z"); };
+      const dd = t => z(new Date(t).getUTCDate()), hh = t => z(new Date(t).getUTCHours());
+      // MOS gives categories, so each is written as a typical TAF value
+      const VIS = { 1: [0.25, "1/4SM"], 2: [0.75, "3/4SM"], 3: [1.5, "1 1/2SM"], 4: [2, "2SM"], 5: [4, "4SM"], 6: [6, "6SM"], 7: [6.5, "P6SM"] };
+      const CIG = { 1: 100, 2: 300, 3: 700, 4: 1500, 5: 2500, 6: 5000, 7: 9000 };
+
+      const list = rows.map(r => ({ r, t: ms(r.ftime) }))
+        .filter(x => Number.isFinite(x.t) && x.t > nowMs - 3600000)
+        .sort((a, b) => a.t - b.t)
+        .filter((x, i, a) => x.t < a[0].t + 24 * 3600000);
+      if (!list.length) return `No current ${model} guidance for ${site}.`;
+
+      const hours = list.map(({ r, t }, i) => {
+        const dir = num(r.wdr), spd = num(r.wsp), gst = num(r.gst);
+        const cld = String(r.cld || "").trim().toUpperCase();
+        const [vis, visText] = VIS[num(r.vis)] || [null, "////SM"];
+        const cig = CIG[num(r.cig)] ?? (num(r.cig) === 8 ? 99999 : null);
+
+        let sky = "////";
+        if (CIG[num(r.cig)]) sky = `${cld === "BK" ? "BKN" : "OVC"}${String(cig / 100).padStart(3, "0")}`;
+        else if (num(r.cig) === 8) sky = { CL: "SKC", FW: "FEW050", SC: "SCT050", BK: "BKN200", OV: "BKN200" }[cld] || "SKC";
+
+        // precip: LAMP yes/no flag, or MOS 6-h probability of 50% or more
+        // (p06 is only on every other MOS row, so borrow the next one for the rows between)
+        const p06 = model === "GFS" ? num(r.p06) ?? num(list[i + 1]?.r.p06) : null;
+        const wet = String(r.pco || "").trim().toUpperCase() === "Y" || p06 >= 50;
+        const type = { R: "RA", S: "SN", Z: "FZRA" }[String(r.typ || "").trim().toUpperCase()] || "RA";
+        const wx = [];
+        if (num(r.lp1) >= 40) wx.push(wet ? "TSRA" : "VCTS");
+        else if (wet) wx.push(type);
+        const obv = String(r.obv || "").trim().toUpperCase();
+        if (vis !== null && vis <= 6 && ["BR", "FG", "HZ"].includes(obv)) wx.push(obv);
+
+        let wind = "/////KT";
+        if (spd === 0) wind = "00000KT";
+        else if (spd !== null && dir !== null) {
+          wind = `${z(dir % 360 || 360).padStart(3, "0")}${z(spd)}${gst !== null && gst > spd ? "G" + z(gst) : ""}KT`;
+        }
+        const limits = CAC[site] || CAC.KPAH;
+        const below = limits.filter(([c, v]) => (cig !== null && cig < c) || (vis !== null && vis < v)).length;
+        return { t, dir, spd: spd ?? 0, gusty: wind.includes("G"), below, wx: wx.join(" "),
+          text: [wind, visText, ...wx, sky].join(" ") };
+      });
+
+      // New line only for a change in category, weather or wind
+      const changed = (a, b) => {
+        const turn = (a.dir !== null && b.dir !== null) ? Math.abs(((a.dir - b.dir + 540) % 360) - 180) : 0;
+        return a.below !== b.below || a.wx !== b.wx || a.gusty !== b.gusty
+          || (turn > 30 && Math.max(a.spd, b.spd) >= 7)   // ignore light, wandering winds
+          || (Math.abs(a.spd - b.spd) >= 10 && Math.max(a.spd, b.spd) >= 12);
+      };
+
+      const run = ms(list[0].r.runtime) || nowMs;
+      const end = hours[hours.length - 1].t + 3600000;
+      let cur = hours[0];
+      const lines = [`TAF ${site} ${dd(run)}${hh(run)}${z(new Date(run).getUTCMinutes())}Z ${dd(cur.t)}${hh(cur.t)}/${dd(end)}${hh(end)} ${cur.text}`];
+      for (const h of hours.slice(1)) {
+        if (!changed(cur, h)) continue;
+        lines.push(`  FM${dd(h.t)}${hh(h.t)}00 ${h.text}`);
+        cur = h;
+      }
+      return `${model} GUIDANCE in TAF format (not an official TAF)\n` + lines.join("\n");
+    }
+
     async function fetchGuidance(site, model) {
       const key = `${site}:${model}`;
       const fetchedUtc = new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
@@ -936,16 +1004,7 @@
           if (!rows.length) {
             text = `No ${model} MOS records returned for ${site}.`;
           } else {
-            const lines = rows.slice(0, 18).map(r => {
-              const t = r.ftime || r.runtime || "";
-              const w = r.wdr != null && r.wsp != null ? `${String(r.wdr).padStart(3, "0")}${String(r.wsp).padStart(2, "0")}KT` : "";
-              const visCat = ["", "<1/2", "1/2-<1", "1-<2", "2-<3", "3-5", "6", ">6"][r.vis]; const vis = visCat ? `${visCat}SM` : "";
-              const cigCat = ["", "<200", "200-400", "500-900", "1000-1900", "2000-3000", "3100-6500", "6600-12000", ">12000/UNL"][r.cig]; const cig = cigCat ? `CIG ${cigCat}` : "";
-              const sky = r.cld || "";
-              const wx = r.obv && r.obv !== "N" ? r.obv : "";
-              return `${t}  ${w}  ${vis}  ${cig}  ${sky}  ${wx}`.trim();
-            });
-            text = `${model} MOS GUIDANCE (${site})\n` + lines.join("\n");
+            text = mosToTaf(model, site, rows);
           }
         } catch (_) {
           text = raw.trim() || `Empty ${model} guidance response for ${site}.`;
