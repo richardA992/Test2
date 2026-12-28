@@ -1014,7 +1014,7 @@
     async function fetchGuidance(site, model) {
       const key = `${site}:${model}`;
       const fetchedUtc = new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
-      const mosUrl = `https://mesonet.agron.iastate.edu/api/1/mos.json?station=${encodeURIComponent(site)}&model=${encodeURIComponent(model)}`;
+      const mosUrl = `https://mesonet.agron.iastate.edu/api/1/mos.json?station=${encodeURIComponent(site)}&model=${model === "LAMP" ? "LAV" : encodeURIComponent(model)}`;
 
       try {
         const raw = await fetchText(mosUrl);
@@ -1028,10 +1028,10 @@
             const lines = rows.slice(0, 18).map(r => {
               const t = r.ftime || r.runtime || "";
               const w = r.wdr != null && r.wsp != null ? `${String(r.wdr).padStart(3, "0")}${String(r.wsp).padStart(2, "0")}KT` : "";
-              const vis = r.vis != null ? `${r.vis}SM` : "";
-              const cig = r.cig != null ? `CIG${r.cig}` : "";
-              const sky = r.sky || "";
-              const wx = r.weather || "";
+              const visCat = ["", "<1/2", "1/2-<1", "1-<2", "2-<3", "3-5", "6", ">6"][r.vis]; const vis = visCat ? `${visCat}SM` : "";
+              const cigCat = ["", "<200", "200-400", "500-900", "1000-1900", "2000-3000", "3100-6500", "6600-12000", ">12000/UNL"][r.cig]; const cig = cigCat ? `CIG ${cigCat}` : "";
+              const sky = r.cld || "";
+              const wx = r.obv && r.obv !== "N" ? r.obv : "";
               return `${t}  ${w}  ${vis}  ${cig}  ${sky}  ${wx}`.trim();
             });
             text = `${model} MOS GUIDANCE (${site})\n` + lines.join("\n");
@@ -1064,8 +1064,7 @@
           if (snap && snap.sites) {
             state.lastErrors = [];
             state.lastFetchUtc = snap.fetchedUtc || new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
-            const now = new Date();
-            const hhmm = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
+            const hhmm = String(state.lastFetchUtc).slice(11, 16);
             for (const site of state.sites) {
               const sData = snap.sites[site] || {};
               const metars = Array.isArray(sData.metars) ? sData.metars : [];
