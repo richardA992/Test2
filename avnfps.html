@@ -801,17 +801,19 @@
       return String(val || "").split(/[;,]/).map(s => s.trim().toUpperCase()).filter(Boolean);
     }
 
-    // >>> EDIT LIMITS HERE (national amendment thresholds; replace with site CAC values)
-    const LIMITS = {
-      vis: [0.5, 1, 2, 3, 5],               // SM
-      cig: [200, 600, 1000, 2000, 3100],    // ft (3100 puts 3000 ft in the lower category)
-      fuelVis: 3, fuelCig: 2000
+    // >>> EDIT LIMITS HERE: NWS CAC thresholds A-E per airport as [ceiling ft, visibility SM]
+    // https://www.weather.gov/media/aviation/CAC_Thresholds_TAF_Sites.pdf (effective 26 Nov 2026)
+    const cac = b => [[200, 0.5], b, [1000, 3], [3000, 5], [2000, 3]];
+    const CAC = {
+      KPAH: cac([600, 2]), KCGI: cac([700, 2]), KEVV: cac([800, 2]),
+      KMVN: cac([600, 2]), KOWB: cac([800, 2.25])
     };
+    const LIMITS = { fuelVis: 3, fuelCig: 2000 };
     // <<<
 
     // Rules follow the default AvnFPS mtrs.cfg
     function evaluateTolerance(pm, ap) {
-      const na = { tpe: "c-na", vis: "c-na", wnd: "c-na", wx: "c-na", cig: "c-na",
+      const na = { cat: "c-na", tpe: "c-na", vis: "c-na", wnd: "c-na", wx: "c-na", cig: "c-na",
         persistVis: "c-na", persistWnd: "c-na", persistWx: "c-na", persistCig: "c-na",
         ltg: "c-na", rtfg: "c-na", ccfp: "c-na",
         gridVis: "c-na", gridWnd: "c-na", gridWx: "c-na", gridSky: "c-na", llws: "c-na" };
@@ -820,6 +822,9 @@
       const reasons = [];
       const RANK = ["c-ok", "c-warn", "c-out", "c-bad"];
       const cat = (v, limits) => limits.filter(t => t <= v).length;
+      const site = (pm.text.match(/\b(K[A-Z]{3})\b/) || [])[1];
+      const thr = CAC[site] || CAC.KPAH;
+      const limitsOf = i => [...new Set(thr.map(t => t[i]))].sort((x, y) => x - y);
 
       // Categories between the observation and the prevailing-to-TEMPO range
       function catCheck(label, obs, prev, occ, limits) {
@@ -830,8 +835,20 @@
         if (d) reasons.push(`${label} differs by ${d} categor${d > 1 ? "ies" : "y"}`);
         return RANK[Math.min(d, 3)];
       }
-      const visCls = catCheck("Visibility", pm.vis, ap.vis, ap.tempo?.vis, LIMITS.vis);
-      const cigCls = catCheck("Ceiling", pm.ceiling, ap.ceiling, ap.tempo?.ceiling, LIMITS.cig);
+      const visCls = catCheck("Visibility", pm.vis, ap.vis, ap.tempo?.vis, limitsOf(1));
+      const cigCls = catCheck("Ceiling", pm.ceiling, ap.ceiling, ap.tempo?.ceiling, limitsOf(0));
+
+      // cat: how many A-E thresholds the conditions are below (ceiling OR visibility)
+      const below = (c, v) => thr.filter(([tc, tv]) => (c !== null && c < tc) || (v !== null && v < tv)).length;
+      let catCls = "c-na";
+      if ((pm.vis !== null || pm.ceiling !== null) && (ap.vis !== null || ap.ceiling !== null)) {
+        const o = below(pm.ceiling, pm.vis);
+        const prev = below(ap.ceiling, ap.vis);
+        const occ = ap.tempo ? below(ap.tempo.ceiling ?? ap.ceiling, ap.tempo.vis ?? ap.vis) : prev;
+        const d = Math.max(Math.min(prev, occ) - o, o - Math.max(prev, occ), 0);
+        if (d) reasons.push(`CAC: ${d} threshold${d > 1 ? "s" : ""} differ at ${site}`);
+        catCls = RANK[Math.min(d, 3)];
+      }
 
       let wndCls = "c-na";
       if (pm.wind && ap.wind) {
@@ -868,11 +885,11 @@
         reasons.push(`Fuel alternate: only the ${obsLow ? "METAR" : "TAF"} is below limits`);
       }
 
-      const all = [visCls, cigCls, wndCls, wxCls, fuelCls];
+      const all = [visCls, cigCls, wndCls, wxCls, fuelCls, catCls];
       const tpe = visCls === "c-na" && cigCls === "c-na" ? "c-na"
         : RANK[Math.max(...all.map(c => RANK.indexOf(c)))];
       if (!reasons.length) reasons.push("OBS vs TAF within limits.");
-      return { ...na, tpe, vis: visCls, wnd: wndCls, wx: wxCls, cig: cigCls,
+      return { ...na, tpe, vis: visCls, wnd: wndCls, wx: wxCls, cig: cigCls, cat: catCls,
         llws: pm.wind && pm.wind.gst >= 30 ? "c-warn" : "c-ok", reasons };
     }
 
@@ -883,7 +900,7 @@
       ev.persistWnd = later.wnd;
       ev.persistWx = later.wx;
       ev.persistCig = later.cig;
-      ev.persistCat = later.tpe;
+      ev.persistCat = later.cat;
       return ev;
     }
 
@@ -1232,7 +1249,7 @@
         };
 
         tr.appendChild(makeGroup("metar", [
-          ["tpe", ev.tpe], ["vis", ev.vis], ["wnd", ev.wnd], ["wx", ev.wx], ["cig", ev.cig], ["cat", ev.tpe]
+          ["tpe", ev.tpe], ["vis", ev.vis], ["wnd", ev.wnd], ["wx", ev.wx], ["cig", ev.cig], ["cat", ev.cat]
         ]));
         tr.appendChild(makeGroup("persist", [
           ["vis", ev.persistVis], ["wnd", ev.persistWnd], ["wx", ev.persistWx], ["cig", ev.persistCig], ["cat", ev.persistCat]
