@@ -485,7 +485,7 @@
       </div>
       <div class="p-2 space-y-2 overflow-y-auto flex-1 bg-[#d4d0c8]">
         <div class="text-[11px] font-mono">
-          Paste raw METAR/SPECI and TAF lines for KPAH, KCGI, KEVV, KMVN, KOWB (useful when CORS/proxies block browser fetches).
+          Paste raw METAR/SPECI and TAF lines for KPAH, KCGI, KEVV, KOWB, KMVN (useful when CORS/proxies block browser fetches).
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button class="motif-btn px-2.5 py-0.5" id="btnLoadObsFile">Load .TXT File</button>
@@ -502,7 +502,7 @@
   </div>
 
   <script>
-    const DEFAULT_SITES = ["KPAH", "KCGI", "KEVV", "KMVN", "KOWB"];
+    const DEFAULT_SITES = ["KPAH", "KCGI", "KEVV", "KOWB", "KMVN"];
     const RULES_STORAGE_KEY = "avnfp_ob92_rules_xml_v1";
     const REPO_DATA_URL = "./data/weather.json";
     const DEFAULT_RULES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
