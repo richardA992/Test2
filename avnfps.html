@@ -829,7 +829,7 @@
         : RANK[Math.max(...all.map(c => RANK.indexOf(c)))];
       if (!reasons.length) reasons.push("OBS vs TAF within limits.");
       return { ...na, tpe, vis: visCls, wnd: wndCls, wx: wxCls, cig: cigCls, cat: catCls,
-        llws: pm.wind && pm.wind.gst >= 30 ? "c-warn" : "c-ok", reasons };
+        llws: "c-na", reasons };
     }
 
     function evaluateSite(pm, rawTaf) {
@@ -1096,6 +1096,7 @@
       if (colKey === "ltg") lines.push("LTG: " + (rec.eval?.ltgText || "No data"));
       if (colKey === "rltg") lines.push("RLTG: " + (rec.eval?.rltgText || "No data"));
       if (colKey === "ccfp") lines.push("CCFP: " + (rec.eval?.ccfpText || "No data"));
+      if (colKey === "llws") lines.push("LLWS: " + (rec.eval?.llwsText || "No data"));
       if (colKey === "grids") {
         lines.push(`COLUMN ${colKey.toUpperCase()}: UNLINKED / N/A in browser situational awareness mode.`);
       }
@@ -1301,6 +1302,7 @@
     function render() {
       applyLightning();
       applyCcfp();
+      applyLlws();
       const badge = document.getElementById("sourceBadge");
       badge.textContent = state.dataSource;
       badge.className = "badge-src " + (
@@ -1607,6 +1609,91 @@
       }
     }
 
+    // ===== Low-level wind shear (llws) from radar VAD wind profiles =====
+    // Method from Unidata awips2 LLWSThread / LLWSMonitor and llws.cfg
+    const WS_RADAR = { KPAH: "PAH", KCGI: "PAH", KMVN: "PAH", KEVV: "VWX", KOWB: "VWX" };
+    const NVW_URL = "https://unidata-nexrad-level3.s3.amazonaws.com";
+    const WS_MAX_AGE = 90 * 60000;
+    const vwp = {};   // radar -> { t, elevM, levels: [{ h (m above radar), u, v (m/s) }] } or { error }
+
+    function parseNvw(buf) {
+      const d = new DataView(buf);
+      let elevM = null;
+      // radar height (ft) sits in the product description block of message 48
+      for (let o = 0; o + 30 < d.byteLength && o < 200; o++) {
+        if (d.getInt16(o) === 48 && d.getInt16(o + 18) === -1) { elevM = d.getInt16(o + 28) * 0.3048; break; }
+      }
+      const text = new TextDecoder("latin1").decode(buf);
+      // table rows: ALT(100 ft MSL)  U  V  W  DIR  SPD(kt)
+      const row = /\s(\d{3})\s+(-?\d+\.\d)\s+(-?\d+\.\d)\s+(?:-?\d+\.\d|NA)\s+\d{3}\s+\d{3}\s/g;
+      const levels = [...text.matchAll(row)].map(m => ({ h: +m[1] * 30.48 - elevM, u: +m[2], v: +m[3] }))
+        .sort((a, b) => a.h - b.h);
+      return elevM === null ? null : { elevM, levels };
+    }
+
+    async function latestVwp(radar) {
+      let key = null;
+      for (let back = 0; back < 2 && !key; back++) {
+        const t = new Date(Date.now() - back * 3600000).toISOString();
+        const prefix = `${radar}_NVW_${t.slice(0, 13).replace(/[-T]/g, "_")}`;
+        const xml = await fetchText(`${NVW_URL}/?list-type=2&prefix=${prefix}`);
+        key = [...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map(m => m[1]).sort().pop();
+      }
+      if (!key) throw new Error("no recent wind profile");
+      const res = await fetch(`${NVW_URL}/${key}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const parsed = parseNvw(await res.arrayBuffer());
+      const k = key.split("_").slice(2).map(Number);
+      if (!parsed || !parsed.levels.length) throw new Error("no winds in profile");
+      return { ...parsed, t: Date.UTC(k[0], k[1] - 1, k[2], k[3], k[4], k[5]) };
+    }
+
+    async function refreshVwp() {
+      await Promise.all([...new Set(Object.values(WS_RADAR))].map(async radar => {
+        try { vwp[radar] = await latestVwp(radar); }
+        catch (err) { vwp[radar] = { error: String(err.message || err) }; }
+      }));
+      render();
+    }
+
+    // strongest vector shear (1/s) between the surface wind and 2000 ft, over layers of 200 ft or more
+    function maxShear(sfc, levels) {
+      const all = [{ h: 10, ...sfc }];
+      for (const l of levels) { if (l.h > 10) all.push(l); if (l.h > 625) break; }
+      let best = { s: 0, top: null };
+      for (let i = 0; i < all.length; i++) {
+        const b = all.slice(i + 1).find(x => x.h - all[i].h >= 60.9);
+        if (!b) continue;
+        const s = Math.hypot(b.u - all[i].u, b.v - all[i].v) / (b.h - all[i].h);
+        if (s > best.s) best = { s, top: b };
+      }
+      return best;
+    }
+
+    function applyLlws() {
+      const now = Date.now();
+      for (const site of state.sites) {
+        const rec = state.records[site];
+        if (!rec || !rec.eval) continue;
+        const ev = rec.eval, taf = rec.rawTaf || "", radar = WS_RADAR[site], p = vwp[radar];
+        ev.llws = "c-na";
+        ev.llwsText = p?.error ? `K${radar} wind profile: ${p.error}` : "Wind profile loading";
+        const w = String(rec.rawMetar || "").match(/\s(\d{3}|VRB)(\d{2,3})(?:G\d{2,3})?KT\b/);
+        if (!taf || !p || p.error) continue;
+        if (now - p.t > WS_MAX_AGE) { ev.llwsText = `K${radar} wind profile is out of date`; continue; }
+        if (!w) { ev.llwsText = "No current surface wind"; continue; }
+        // variable winds count as calm, as in AvnFPS
+        const dir = w[1] === "VRB" ? 0 : +w[1] * Math.PI / 180, spd = w[1] === "VRB" ? 0 : +w[2] * 0.514;
+        const { s, top } = maxShear({ u: -spd * Math.sin(dir), v: -spd * Math.cos(dir) }, p.levels);
+        if (!top) continue;
+        const hasWs = tafHas(taf, now, /(^|\s)WS\d{3}\/\d{5,6}KT/);
+        const deg = (Math.round((270 - Math.atan2(top.v, top.u) * 180 / Math.PI) / 10) * 10 + 360) % 360 || 360;
+        const group = `WS${String(Math.round(top.h * 3.281 / 100)).padStart(3, "0")}/${String(deg).padStart(3, "0")}${String(Math.round(Math.hypot(top.u, top.v) * 1.944)).padStart(2, "0")}KT`;
+        ev.llws = hasWs || s < 0.12 ? "c-ok" : s >= 0.17 ? "c-bad" : "c-warn";
+        ev.llwsText = `Max shear ${s.toFixed(2)} 1/s (${group}) from K${radar} radar at ${new Date(p.t).toISOString().slice(11, 16)}Z; WS ${hasWs ? "is" : "is not"} in TAF.`;
+      }
+    }
+
     function applyLightning() {
       const now = Date.now();
       for (const site of state.sites) {
@@ -1655,6 +1742,8 @@
     setInterval(refreshLampProb, 15 * 60 * 1000);
     refreshCcfp();
     setInterval(refreshCcfp, 15 * 60 * 1000);
+    refreshVwp();
+    setInterval(refreshVwp, 5 * 60 * 1000);
   </script>
 </body>
 </html>
