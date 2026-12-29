@@ -896,10 +896,12 @@
       const VIS = { 1: [0.25, "1/4SM"], 2: [0.75, "3/4SM"], 3: [1.5, "1 1/2SM"], 4: [2, "2SM"], 5: [4, "4SM"], 6: [6, "6SM"], 7: [6.5, "P6SM"] };
       const CIG = { 1: 100, 2: 300, 3: 700, 4: 1500, 5: 2500, 6: 5000, 7: 9000 };
 
+      // end with the current TAF cycle (00/06/12/18Z + 24 h; a new one takes over about 1 h early)
+      const full = Math.floor((nowMs + 3600000) / 21600000) * 21600000 + 24 * 3600000;
       const list = rows.map(r => ({ r, t: ms(r.ftime) }))
         .filter(x => Number.isFinite(x.t) && x.t > nowMs - 3600000)
         .sort((a, b) => a.t - b.t)
-        .filter((x, i, a) => x.t < a[0].t + 24 * 3600000);
+        .filter(x => x.t < full);
       if (!list.length) return `No current ${model} guidance for ${site}.`;
 
       const hours = list.map(({ r, t }, i) => {
@@ -943,8 +945,7 @@
       };
 
       const run = ms(list[0].r.runtime) || nowMs;
-      // 24-hour TAF when the guidance reaches that far (rows may be 3 h apart)
-      const full = hours[0].t + 24 * 3600000;
+      // run to the end of the cycle if the guidance reaches that far (rows may be 3 h apart)
       const end = rows.some(r => ms(r.ftime) >= full) ? full : hours[hours.length - 1].t + 3600000;
       // TAF periods write an ending midnight as hour 24 of the day before
       const endText = hh(end) === "00" ? dd(end - 3600000) + "24" : dd(end) + hh(end);
