@@ -943,9 +943,13 @@
       };
 
       const run = ms(list[0].r.runtime) || nowMs;
-      const end = hours[hours.length - 1].t + 3600000;
+      // 24-hour TAF when the guidance reaches that far (rows may be 3 h apart)
+      const full = hours[0].t + 24 * 3600000;
+      const end = rows.some(r => ms(r.ftime) >= full) ? full : hours[hours.length - 1].t + 3600000;
+      // TAF periods write an ending midnight as hour 24 of the day before
+      const endText = hh(end) === "00" ? dd(end - 3600000) + "24" : dd(end) + hh(end);
       let cur = hours[0];
-      const lines = [`TAF ${site} ${dd(run)}${hh(run)}${z(new Date(run).getUTCMinutes())}Z ${dd(cur.t)}${hh(cur.t)}/${dd(end)}${hh(end)} ${cur.text}`];
+      const lines = [`TAF ${site} ${dd(run)}${hh(run)}${z(new Date(run).getUTCMinutes())}Z ${dd(cur.t)}${hh(cur.t)}/${endText} ${cur.text}`];
       for (const h of hours.slice(1)) {
         if (!changed(cur, h)) continue;
         lines.push(`  FM${dd(h.t)}${hh(h.t)}00 ${h.text}`);
