@@ -297,10 +297,18 @@
     <!-- Menu Bar -->
     <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1 border-b border-[#808080] bg-[#d4d0c8]">
       <div class="flex items-center gap-3 text-[11px]">
-        <button class="underline cursor-pointer bg-transparent border-0 p-0" id="menuFile">File</button>
+        <span class="relative">
+          <button class="underline cursor-pointer bg-transparent border-0 p-0" id="menuFile">File</button>
+          <div id="fileMenu" class="hidden absolute left-0 top-full mt-1 z-50 w-52 border border-[#404040] bg-[#d4d0c8] shadow-md p-1 text-[12px]">
+            <label class="flex items-center gap-2 px-2 py-2 cursor-pointer"><input type="checkbox" id="chkWriting"> TAF Writing Mode</label>
+            <button class="block w-full text-left px-2 py-2 bg-transparent border-0" id="fileRefresh">Refresh data now</button>
+            <button class="block w-full text-left px-2 py-2 bg-transparent border-0" id="fileClearMine">Clear my TAFs</button>
+          </div>
+        </span>
         <button class="underline cursor-pointer bg-transparent border-0 p-0" id="menuOptions">Options</button>
         <button class="underline cursor-pointer bg-transparent border-0 p-0" id="menuHelp">Help</button>
         <span id="sourceBadge" class="badge-src src-init">INIT</span>
+        <span id="writingBadge" class="hidden font-bold text-[10px] px-1 bg-[#ffd400] text-black border border-[#404040]">WRITING MODE</span>
         <span id="lastFetchText" class="font-mono text-[10px] text-[#222]">Last fetch: never</span>
       </div>
     </div>
@@ -1022,6 +1030,59 @@
       return m ? formatTafLines(m[0]) : "";
     }
 
+    // ===== TAF Writing Mode: your TAFs stay on this page only; nothing is transmitted =====
+    const WRITING_KEY = "avnfps.writing";
+    const writing = { on: false, sent: {}, drafts: {} };
+    try { Object.assign(writing, JSON.parse(localStorage.getItem(WRITING_KEY) || "{}")); } catch (_) { /* storage unavailable */ }
+    function storeWriting() {
+      try { localStorage.setItem(WRITING_KEY, JSON.stringify(writing)); return true; } catch (_) { return false; }
+    }
+
+    // put the sent TAF (writing mode on) or the real one (off) on each site
+    function applyWriting() {
+      const now = Date.now();
+      for (const site of state.sites) {
+        const rec = state.records[site];
+        if (!rec || rec.rawTaf === undefined) continue;
+        if (rec.liveTaf === undefined) { rec.liveTaf = rec.rawTaf; rec.liveTafTime = rec.tafTime; }
+        const mine = writing.on ? writing.sent[site] : "";
+        const expired = mine && tafEndMs(mine, now) < now;
+        rec.local = !!mine && !expired;
+        const taf = rec.local ? mine : rec.liveTaf;
+        rec.tafTime = rec.local ? "LOCAL" : rec.liveTafTime;
+        if (taf === rec.rawTaf) continue;
+        rec.rawTaf = taf;
+        rec.activePeriod = selectActiveTafPeriod(taf);
+        rec.eval = evaluateSite(rec.parsedMetar, taf);
+      }
+      document.getElementById("writingBadge").classList.toggle("hidden", !writing.on);
+      document.getElementById("chkWriting").checked = writing.on;
+    }
+
+    function keepDraft() {
+      if (!writing.on) return;
+      writing.drafts[state.editor.site] = document.getElementById("editorSlate").value;
+      storeWriting();
+    }
+
+    function editorText(site) {
+      const rec = state.records[site] || {};
+      if (writing.on) return writing.drafts[site] || writing.sent[site] || rec.rawTaf || "";
+      return rec.draftTaf || rec.rawTaf || "";
+    }
+
+    function sendLocalTaf() {
+      const site = state.editor.site, status = document.getElementById("edQcStatus");
+      const text = document.getElementById("editorSlate").value.trim();
+      const end = tafEndMs(text, Date.now());
+      if (!new RegExp(`\\b${site}\\b`).test(text) || !end) { status.textContent = `Not sent: needs ${site} and a valid period like 2900/2924.`; return; }
+      if (end < Date.now()) { status.textContent = "Not sent: that valid period has already ended."; return; }
+      writing.sent[site] = writing.drafts[site] = text;
+      const stored = storeWriting();
+      render();
+      status.textContent = `Sent to this page only (not transmitted).${stored ? "" : " This browser will not keep it after a reload."}`;
+    }
+
     async function refreshAllData() {
       state.loading = true;
       setStatus("Fetching METAR/TAF data...");
@@ -1099,7 +1160,7 @@
       if (colKey === "llws") lines.push("LLWS: " + (rec.eval?.llwsText || "No data"));
       if (colKey === "grids") lines.push("GRIDS: " + (rec.eval?.gridText || "No data"));
       if (rec.rawTaf) {
-        lines.push("TAF:");
+        lines.push(rec.local ? "YOUR TAF (local only):" : "TAF:");
         lines.push(rec.rawTaf);
       }
       if (rec.rawMetar) {
@@ -1280,8 +1341,7 @@
       gSel.innerHTML = state.sites.map(s => `<option value="${s}" ${s === site ? "selected" : ""}>${s}</option>`).join("");
       gSel.onchange = () => openEditorForSite(gSel.value, state.editor.prodType);
 
-      const rec = state.records[site] || {};
-      document.getElementById("editorSlate").value = rec.draftTaf || rec.rawTaf || "";
+      document.getElementById("editorSlate").value = editorText(site);
       document.getElementById("edQcStatus").textContent = "";
 
       const backdrop = document.getElementById("editorModalBackdrop");
@@ -1298,6 +1358,7 @@
     }
 
     function render() {
+      applyWriting();
       applyLightning();
       applyCcfp();
       applyLlws();
@@ -1367,11 +1428,13 @@
 
     document.getElementById("btnEdLoad").onclick = () => {
       const rec = state.records[state.editor.site] || {};
-      document.getElementById("editorSlate").value = rec.rawTaf || "";
+      document.getElementById("editorSlate").value = rec.liveTaf ?? rec.rawTaf ?? "";
+      keepDraft();
       document.getElementById("edQcStatus").textContent = "Loaded latest fetched TAF.";
     };
     document.getElementById("btnEdClear").onclick = () => {
       document.getElementById("editorSlate").value = "";
+      keepDraft();
     };
     document.getElementById("btnEdQc").onclick = () => {
       const txt = document.getElementById("editorSlate").value.trim();
@@ -1384,22 +1447,23 @@
       const site = state.editor.site;
       if (!state.records[site]) state.records[site] = {};
       state.records[site].draftTaf = document.getElementById("editorSlate").value;
+      keepDraft();
       document.getElementById("edQcStatus").textContent = "Saved local draft.";
     };
     document.getElementById("btnEdRestore").onclick = () => {
-      const rec = state.records[state.editor.site] || {};
-      document.getElementById("editorSlate").value = rec.draftTaf || rec.rawTaf || "";
+      document.getElementById("editorSlate").value = editorText(state.editor.site);
       document.getElementById("edQcStatus").textContent = "Restored draft.";
     };
     document.getElementById("btnEdSend").onclick = () => {
-      state.queued.push({ site: state.editor.site, prod: state.editor.prodType, at: new Date().toISOString() });
-      document.getElementById("edQcStatus").textContent = `Queued (${state.queued.length} total, non-operational).`;
+      if (writing.on) return sendLocalTaf();
+      document.getElementById("edQcStatus").textContent = "Not sent. Turn on TAF Writing Mode in the File menu first.";
     };
     document.getElementById("btnApplyTool").onclick = () => {
       const tool = document.getElementById("toolSelect").value;
       const ta = document.getElementById("editorSlate");
       if (tool === "FormatLines") ta.value = formatTafLines(ta.value);
       if (tool === "StripRemarks") ta.value = ta.value.replace(/\bRMK\b.*$/gm, "").trim();
+      keepDraft();
     };
 
     document.getElementById("btnRulesConfig").onclick = openRulesModal;
@@ -1421,7 +1485,26 @@
       setStatus("Reset OB9.2.X XML rules to defaults.");
     };
 
-    document.getElementById("menuFile").onclick = refreshAllData;
+    const fileMenu = document.getElementById("fileMenu");
+    document.getElementById("menuFile").onclick = e => { e.stopPropagation(); fileMenu.classList.toggle("hidden"); };
+    fileMenu.onclick = e => e.stopPropagation();
+    document.addEventListener("click", () => fileMenu.classList.add("hidden"));
+    document.getElementById("editorSlate").addEventListener("input", keepDraft);
+    document.getElementById("chkWriting").onchange = e => {
+      writing.on = e.target.checked;
+      storeWriting();
+      fileMenu.classList.add("hidden");
+      render();
+      setStatus(writing.on ? "TAF Writing Mode on: sent TAFs stay on this page." : "TAF Writing Mode off: showing real TAFs.");
+    };
+    document.getElementById("fileRefresh").onclick = () => { fileMenu.classList.add("hidden"); refreshAllData(); };
+    document.getElementById("fileClearMine").onclick = () => {
+      fileMenu.classList.add("hidden");
+      if (!confirm("Delete all your sent TAFs and drafts?")) return;
+      writing.sent = {}; writing.drafts = {};
+      storeWriting();
+      render();
+    };
     document.getElementById("menuOptions").onclick = openRulesModal;
     document.getElementById("menuHelp").onclick = () => setStatus("AvnFPS OB8.3.1 browser emulator with OB9.2.X XML rule evaluation.");
 
