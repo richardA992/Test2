@@ -1090,7 +1090,8 @@
       }
       if (colKey === "ltg") lines.push("LTG: " + (rec.eval?.ltgText || "No data"));
       if (colKey === "rltg") lines.push("RLTG: " + (rec.eval?.rltgText || "No data"));
-      if (colKey === "ccfp" || colKey === "grids") {
+      if (colKey === "ccfp") lines.push("CCFP: " + (rec.eval?.ccfpText || "No data"));
+      if (colKey === "grids") {
         lines.push(`COLUMN ${colKey.toUpperCase()}: UNLINKED / N/A in browser situational awareness mode.`);
       }
       if (rec.rawTaf) {
@@ -1294,6 +1295,7 @@
 
     function render() {
       applyLightning();
+      applyCcfp();
       const badge = document.getElementById("sourceBadge");
       badge.textContent = state.dataSource;
       badge.className = "badge-src " + (
@@ -1517,13 +1519,87 @@
     }
 
     // Thunder in the TAF: prevailing, VCTS, TEMPO or PROB valid at that time
-    function tafHasTs(rawTaf, atMs) {
-      const ts = x => /(^|\s)[-+]?(VC)?TS/.test(x);
+    const tafHasTs = (rawTaf, atMs) => tafHas(rawTaf, atMs, /(^|\s)[-+]?(VC)?TS/);
+    // true if the prevailing group, or an active TEMPO/PROB, matches at that time
+    function tafHas(rawTaf, atMs, re) {
+      const ts = x => re.test(x);
       if (ts(prevailingTaf(rawTaf, atMs).text)) return true;
       return rawTaf.split(/\s+(?=FM\d{6}|TEMPO\b|BECMG\b|PROB\d{2}\b)/).some(p => {
         const m = p.match(/^(?:TEMPO|PROB\d{2}(?:\s+TEMPO)?)\s+(\d{2})(\d{2})\/(\d{2})(\d{2})/);
         return !!m && tafTimeMs(+m[1], +m[2], 0, atMs) <= atMs && tafTimeMs(+m[3], +m[4], 0, atMs) > atMs && ts(p);
       });
+    }
+
+    // ===== CCFP column (now the TCF), text products from IEM =====
+    // Rules from Unidata awips2 CCFPMonitor and ccfp.cfg
+    const CCFP_PILS = ["CFP01", "CFP02", "CFP03", "CFP04"];
+    let ccfpProducts = [], ccfpFailed = false;
+
+    function parseCcfp(text) {
+      const m = text.match(/CCFP (\d{8}_\d{4}) (\d{8}_\d{4})/);
+      if (!m) return null;
+      const time = x => Date.UTC(+x.slice(0, 4), x.slice(4, 6) - 1, +x.slice(6, 8), +x.slice(9, 11), +x.slice(11, 13));
+      const areas = [...text.matchAll(/^AREA ([\d ]+)/gm)].map(a => {
+        const n = a[1].trim().split(/\s+/).map(Number);   // cvrg conf growth tops speed dir count lat lon...
+        const pts = [];
+        for (let i = 0; i < n[6]; i++) pts.push([n[7 + 2 * i] / 10, -n[8 + 2 * i] / 10]);
+        return { cvrg: n[0], conf: n[1], pts };
+      });
+      return { issued: time(m[1]), valid: time(m[2]), areas };
+    }
+
+    function insideArea([lat, lon], pts) {
+      let inside = false;
+      for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        const [a, b] = pts[i], [c, d] = pts[j];
+        if ((a > lat) !== (c > lat) && lon < b + (d - b) * (lat - a) / (c - a)) inside = !inside;
+      }
+      return inside;
+    }
+
+    async function refreshCcfp() {
+      let failed = false;
+      const found = await Promise.all(CCFP_PILS.map(async pil => {
+        try {
+          return parseCcfp(await fetchText(`https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=${pil}&limit=1&fmt=text`));
+        } catch (_) { failed = true; return null; }
+      }));
+      ccfpProducts = found.filter(Boolean);
+      ccfpFailed = failed;
+      render();
+    }
+
+    function applyCcfp() {
+      const now = Date.now(), hm = t => new Date(t).toISOString().slice(11, 16).replace(":", "") + "Z";
+      // ignore old bulletins (IEM still holds some from years ago)
+      const current = ccfpProducts.filter(x => now - x.issued < 10 * 3600000 && x.valid > now - 1800000)
+        .sort((a, b) => a.valid - b.valid);
+      for (const site of state.sites) {
+        const rec = state.records[site];
+        if (!rec || !rec.eval) continue;
+        const ev = rec.eval, taf = rec.rawTaf || "", pos = SITE_POS[site];
+        ev.ccfp = "c-na";
+        ev.ccfpText = "Missing ccfp forecast";
+        const span = taf.match(/\b(\d{2})(\d{2})\/(\d{2})(\d{2})\b/);
+        if (!pos || !span || !current.length) continue;
+        const from = tafTimeMs(+span[1], +span[2], 0, now), to = tafTimeMs(+span[3], +span[4], 0, now);
+        let level = 0;
+        const notes = [], checked = [];
+        for (const f of current) {
+          if (f.valid < from || f.valid >= to) continue;
+          checked.push(hm(f.valid));
+          for (const a of f.areas.filter(a => insideArea(pos, a.pts))) {
+            const needTs = a.conf === 1 || a.cvrg === 1;
+            const has = tafHas(taf, f.valid, needTs ? /(^|\s)[-+]?(VC)?TS/ : /(^|\s)([-+]?(VC)?TS|(BKN|OVC|SCT|FEW)\d{3}CB)/);
+            const cover = { 1: "75-100%", 2: "50-74%", 3: "25-49%" }[a.cvrg] || "?";
+            notes.push(`${hm(f.valid)}: storm area, coverage ${cover}; ${needTs ? "TS" : "CB"} ${has ? "is" : "is NOT"} in TAF`);
+            if (!has) level = Math.max(level, needTs ? 2 : 1);
+          }
+        }
+        if (!checked.length || (ccfpFailed && !level)) continue;
+        ev.ccfp = ["c-ok", "c-out", "c-bad"][level];
+        ev.ccfpText = `${notes.join(" | ") || "No convection over site"} (checked valid ${checked.join(", ")})`;
+      }
     }
 
     function applyLightning() {
@@ -1572,6 +1648,8 @@
     setInterval(refreshLightning, 60 * 1000);
     refreshLampProb();
     setInterval(refreshLampProb, 15 * 60 * 1000);
+    refreshCcfp();
+    setInterval(refreshCcfp, 15 * 60 * 1000);
   </script>
 </body>
 </html>
