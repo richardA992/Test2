@@ -1097,9 +1097,7 @@
       if (colKey === "rltg") lines.push("RLTG: " + (rec.eval?.rltgText || "No data"));
       if (colKey === "ccfp") lines.push("CCFP: " + (rec.eval?.ccfpText || "No data"));
       if (colKey === "llws") lines.push("LLWS: " + (rec.eval?.llwsText || "No data"));
-      if (colKey === "grids") {
-        lines.push(`COLUMN ${colKey.toUpperCase()}: UNLINKED / N/A in browser situational awareness mode.`);
-      }
+      if (colKey === "grids") lines.push("GRIDS: " + (rec.eval?.gridText || "No data"));
       if (rec.rawTaf) {
         lines.push("TAF:");
         lines.push(rec.rawTaf);
@@ -1303,6 +1301,7 @@
       applyLightning();
       applyCcfp();
       applyLlws();
+      applyGrids();
       const badge = document.getElementById("sourceBadge");
       badge.textContent = state.dataSource;
       badge.className = "badge-src " + (
@@ -1694,6 +1693,133 @@
       }
     }
 
+    // ===== Grids: TAF vs the published NWS forecast grids (api.weather.gov) =====
+    // Rules from Unidata awips2 GridMonitor and grids.cfg
+    const GRID_HOURS = 6, gridData = {};   // site -> { updated, p } or { error }
+
+    async function refreshGrids() {
+      await Promise.all(state.sites.map(async site => {
+        try {
+          const pos = SITE_POS[site];
+          const point = JSON.parse(await fetchText(`https://api.weather.gov/points/${pos[0]},${pos[1]}`));
+          const p = JSON.parse(await fetchText(point.properties.forecastGridData)).properties;
+          gridData[site] = { updated: Date.parse(p.updateTime), p };
+        } catch (err) {
+          gridData[site] = { error: String(err.message || err) };
+        }
+      }));
+      render();
+    }
+
+    // value of one grid element at a time; validTime looks like 2026-12-29T00:00:00+00:00/P1DT3H
+    function gridAt(series, t) {
+      for (const v of series?.values || []) {
+        const [start, dur] = v.validTime.split("/");
+        const m = dur.match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?)?/);
+        const from = Date.parse(start), to = from + ((+m[1] || 0) * 24 + (+m[2] || 0)) * 3600000;
+        if (t >= from && t < to) return v.value;
+      }
+      return null;
+    }
+
+    // prevailing group plus any TEMPO/PROB active at that time
+    function tafGroups(rawTaf, atMs) {
+      const extra = rawTaf.split(/\s+(?=FM\d{6}|TEMPO\b|BECMG\b|PROB\d{2}\b)/).filter(p => {
+        const m = p.match(/^(?:TEMPO|PROB\d{2}(?:\s+TEMPO)?)\s+(\d{2})(\d{2})\/(\d{2})(\d{2})/);
+        return !!m && tafTimeMs(+m[1], +m[2], 0, atMs) <= atMs && tafTimeMs(+m[3], +m[4], 0, atMs) > atMs;
+      });
+      return [prevailingTaf(rawTaf, atMs).text, ...extra].map(text => {
+        const w = text.match(/(?:^|\s)(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?KT\b/);
+        const covers = [...text.matchAll(/\b(SKC|FEW|SCT|BKN|OVC|VV)(?=\d{3}|\b)/g)]
+          .map(m => ({ SKC: 0, FEW: 1, SCT: 2, BKN: 3, OVC: 4, VV: 4 })[m[1]]);
+        return { wind: w ? { dir: w[1] === "VRB" ? null : +w[1], spd: +w[2], gst: w[3] ? +w[3] : +w[2] } : null,
+          vis: parseVis(text), cover: covers.length ? Math.max(...covers) : null };
+      });
+    }
+
+    function compareGrids(site, rawTaf, p, now) {
+      const hm = t => new Date(t).toISOString().slice(11, 13) + "Z";
+      const out = { gridVis: null, gridWnd: null, gridWx: null, gridSky: null };   // null = nothing compared
+      const note = (key, cls, text) => {
+        if (out[key]?.cls !== "c-ok" && out[key]) return;   // keep the first hour that mismatches
+        out[key] = { cls, text };
+      };
+      const limits = [...new Set((CAC[site] || CAC.KPAH).map(x => x[1]))];
+      const cat = v => limits.filter(x => v < x).length;
+      const span = rawTaf.match(/\b(\d{2})(\d{2})\/(\d{2})(\d{2})\b/);
+      if (!span) return out;
+      const from = tafTimeMs(+span[1], +span[2], 0, now), to = tafTimeMs(+span[3], +span[4], 0, now);
+      const first = Math.floor(now / 3600000) * 3600000;
+      for (let i = 0; i < GRID_HOURS; i++) {
+        const t = first + i * 3600000;
+        if (t < from || t >= to) continue;
+        const taf = tafGroups(rawTaf, t);
+        const range = key => { const a = taf.map(g => g[key]).filter(x => x !== null); return a.length ? [Math.min(...a), Math.max(...a)] : null; };
+
+        // wind: api values are km/h
+        const winds = taf.map(g => g.wind).filter(Boolean);
+        const dir = gridAt(p.windDirection, t), kmh = gridAt(p.windSpeed, t), gkmh = gridAt(p.windGust, t);
+        if (winds.length && dir !== null && kmh !== null) {
+          const spd = Math.round(kmh / 1.852), gst = gkmh === null ? spd : Math.round(gkmh / 1.852);
+          const ff = gst >= spd + 10 ? gst : spd;
+          const lo = Math.min(...winds.map(w => w.spd)), hi = Math.max(...winds.map(w => w.gst));
+          const turns = winds.filter(w => w.dir !== null).map(w => Math.abs(((w.dir - dir + 540) % 360) - 180));
+          const dd = !winds.some(w => w.dir === null) && turns.length && Math.min(...turns) >= 30 && (spd >= 12 || hi >= 12);
+          const df = (lo - ff >= 10 && lo >= 12) || (ff - hi >= 10 && ff >= 12);
+          const txt = `${hm(t)}: grids ${String(Math.round(dir / 10) * 10).padStart(3, "0")} at ${spd}${gst >= spd + 10 ? "G" + gst : ""} kt`;
+          note("gridWnd", dd || df ? "c-warn" : "c-ok", `${txt}${dd ? ", direction differs" : ""}${df ? ", speed differs" : ""}`);
+        }
+
+        const vr = range("vis"), m = gridAt(p.visibility, t);
+        if (vr && m !== null) {
+          const sm = Math.round(Math.min(m / 1609.34, 6.5) * 4) / 4;
+          const bad = cat(sm) > cat(vr[0]) || cat(sm) < cat(vr[1]);
+          note("gridVis", bad ? "c-warn" : "c-ok", `${hm(t)}: grids ${sm >= 6.5 ? "P6" : sm}SM${bad ? ", different category from TAF" : ""}`);
+        }
+
+        const cr = range("cover"), pct = gridAt(p.skyCover, t);
+        if (cr && pct !== null) {
+          const c = pct <= 5 ? 0 : pct <= 25 ? 1 : pct <= 50 ? 2 : pct <= 87 ? 3 : 4;
+          const bad = c < cr[0] || c > cr[1];
+          note("gridSky", bad ? "c-warn" : "c-ok", `${hm(t)}: grids ${["SKC", "FEW", "SCT", "BKN", "OVC"][c]} (${pct}%)${bad ? ", TAF differs" : ""}`);
+        }
+
+        const wx = gridAt(p.weather, t);
+        if (wx !== null) {
+          // slight chance / isolated do not count
+          const has = names => wx.some(x => names.includes(x.weather) && !["slight_chance", "isolated", "few"].includes(x.coverage));
+          for (const [label, names, re] of [["TS", ["thunderstorms"], /(^|\s)[-+]?(VC)?TS/],
+              ["Freezing precip", ["freezing_rain", "freezing_drizzle", "sleet"], /(FZRA|FZDZ|PL)/]]) {
+            const g = has(names), f = tafHas(rawTaf, t, re);
+            const cls = g && !f ? "c-out" : f && !g ? "c-warn" : "c-ok";
+            if (cls !== "c-ok" && out.gridWx?.cls === "c-warn" && cls === "c-out") out.gridWx = null;   // the worse one wins
+            note("gridWx", cls, cls === "c-ok" ? `${hm(t)}: TS / freezing precip agree` : `${hm(t)}: ${label} in ${g ? "grids, not TAF" : "TAF, not grids"}`);
+          }
+        }
+      }
+      return out;
+    }
+
+    function applyGrids() {
+      const now = Date.now();
+      for (const site of state.sites) {
+        const rec = state.records[site];
+        if (!rec || !rec.eval) continue;
+        const ev = rec.eval, g = gridData[site];
+        ev.gridVis = ev.gridWnd = ev.gridWx = ev.gridSky = "c-na";
+        ev.gridText = g?.error ? `Grid fetch failed: ${g.error}` : "Grids loading";
+        if (!g || g.error || !rec.rawTaf) continue;
+        if (!(now - g.updated < 18 * 3600000)) { ev.gridText = "Grids are out of date"; continue; }
+        const out = compareGrids(site, rec.rawTaf, g.p, now);
+        const lines = [`Published ${new Date(g.updated).toISOString().slice(11, 16)}Z; next ${GRID_HOURS} h compared`];
+        for (const [key, label] of [["gridVis", "vis"], ["gridWnd", "wnd"], ["gridWx", "wx"], ["gridSky", "sky"]]) {
+          if (out[key]) ev[key] = out[key].cls;
+          lines.push(`${label}: ${!out[key] ? "nothing to compare" : out[key].cls === "c-ok" ? "agrees" : out[key].text}`);
+        }
+        ev.gridText = lines.join(" | ");
+      }
+    }
+
     function applyLightning() {
       const now = Date.now();
       for (const site of state.sites) {
@@ -1744,6 +1870,8 @@
     setInterval(refreshCcfp, 15 * 60 * 1000);
     refreshVwp();
     setInterval(refreshVwp, 5 * 60 * 1000);
+    refreshGrids();
+    setInterval(refreshGrids, 15 * 60 * 1000);
   </script>
 </body>
 </html>
