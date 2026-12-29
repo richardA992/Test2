@@ -951,7 +951,7 @@
         lines.push(`  FM${dd(h.t)}${hh(h.t)}00 ${h.text}`);
         cur = h;
       }
-      return `${model} GUIDANCE in TAF format (not an official TAF)\n` + lines.join("\n");
+      return `${model} GUIDANCE in TAF format\n` + lines.join("\n");
     }
 
     async function fetchGuidance(site, model) {
