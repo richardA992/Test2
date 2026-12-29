@@ -432,6 +432,7 @@
             <button class="motif-tab" data-gtab="ALL_METARS">All Metars</button>
             <button class="motif-tab" data-gtab="GFS_LAMP">GFS-LAMP</button>
             <button class="motif-tab" data-gtab="GFS_MOS">GFS-MOS</button>
+            <button class="motif-tab" data-gtab="RRFS_MOS">RRFS-MOS</button>
             <button class="motif-tab" data-gtab="GRIDS">Grids</button>
           </div>
 
@@ -858,6 +859,33 @@
       return await res.text();
     }
 
+    // RRFS/REFS MOS from wxvol09.github.io (only these stations are published for now)
+    const RRFS_SITES = ["KPAH"];
+    async function fetchRrfs(site) {
+      const fetchedUtc = new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
+      if (!RRFS_SITES.includes(site)) return { fetchedUtc, text: `RRFS MOS is only available for ${RRFS_SITES.join(", ")} right now.` };
+      try {
+        const data = JSON.parse(await fetchText(`https://wxvol09.github.io/RRFS-MOS/data/stations/${site}.json`));
+        const thunder = r => { const n = parseInt(r?.t06, 10); return Number.isFinite(n) ? n : null; };
+        const rows = (data.columns || []).map((r, i, all) => {
+          const gust = r.ext?.gust_kt;
+          return {
+            ftime: r.valid_utc, runtime: data.cycle_utc,
+            wdr: r.wdr == null ? null : r.wdr * 10,   // published in tens of degrees
+            wsp: r.wsp_kt, cig: r.cig, vis: r.vis, cld: r.cld, obv: r.obv, typ: r.typ, p06: r.p06,
+            lp1: thunder(r) ?? thunder(all[i + 1]),
+            gst: gust >= 15 && gust >= r.wsp_kt + 10 ? Math.round(gust) : null
+          };
+        });
+        const age = Math.floor((Date.now() - Date.parse(data.cycle_utc)) / 3600000);
+        const warn = age > 12 ? `*** OLD RUN: ${age} hours old ***\n` : "";
+        const run = String(data.cycle_utc).slice(0, 16).replace("T", " ");
+        return { fetchedUtc, text: `${warn}Model run: ${run}Z\n${mosToTaf("RRFS", site, rows)}` };
+      } catch (err) {
+        return { fetchedUtc, text: `RRFS fetch error for ${site}: ${err.message || err}` };
+      }
+    }
+
     // Turn LAMP/MOS rows into TAF-style lines
     function mosToTaf(model, site, rows, nowMs = Date.now()) {
       const z = n => String(n).padStart(2, "0");
@@ -886,7 +914,7 @@
 
         // precip: LAMP yes/no flag, or MOS 6-h probability of 50% or more
         // (p06 is only on every other MOS row, so borrow the next one for the rows between)
-        const p06 = model === "GFS" ? num(r.p06) ?? num(list[i + 1]?.r.p06) : null;
+        const p06 = model !== "LAMP" ? num(r.p06) ?? num(list[i + 1]?.r.p06) : null;
         const wet = String(r.pco || "").trim().toUpperCase() === "Y" || p06 >= 50;
         const type = { R: "RA", S: "SN", Z: "FZRA" }[String(r.typ || "").trim().toUpperCase()] || "RA";
         const wx = [];
@@ -1202,6 +1230,16 @@
         metaEl.textContent = `Guidance source: UNLINKED / N/A (OB9.2.X grids monitor not wired)`;
         timeEl.textContent = `Fetched: --`;
         boxEl.textContent = `Grids guidance feed not connected in browser situational awareness mode.\nConfigured OB9.2.X grids rules: ${Object.keys(state.rulesConfig.grids || {}).join(", ")}`;
+        return;
+      }
+
+      if (tab === "RRFS_MOS") {
+        metaEl.textContent = `Guidance source: wxvol09.github.io (RRFS/REFS MOS for ${site})`;
+        boxEl.textContent = `Fetching RRFS MOS for ${site}...`;
+        const rr = await fetchRrfs(site);
+        if (state.editor.guidanceTab !== "RRFS_MOS") return;
+        timeEl.textContent = `Fetched: ${rr.fetchedUtc}`;
+        boxEl.textContent = rr.text;
         return;
       }
 
